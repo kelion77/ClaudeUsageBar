@@ -1,6 +1,13 @@
 #!/bin/bash
 
 # Build script for ClaudeUsageBar
+set -euo pipefail
+
+# SwiftUI's macros (@State etc.) need the plugins that ship with Xcode, not with the
+# Command Line Tools. Use Xcode for this build when it is installed.
+if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "/Applications/Xcode.app" ]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
 
 echo "Building ClaudeUsageBar..."
 
@@ -35,7 +42,7 @@ fi
 
 # Compile the Swift app for arm64
 swiftc -parse-as-library -o "$APP_PATH/Contents/MacOS/ClaudeUsageBar_arm64" \
-    ClaudeUsageBar.swift \
+    ClaudeUsageBar.swift MenuBarTitle.swift UsageSnapshot.swift \
     -framework SwiftUI \
     -framework AppKit \
     -framework WebKit \
@@ -43,7 +50,7 @@ swiftc -parse-as-library -o "$APP_PATH/Contents/MacOS/ClaudeUsageBar_arm64" \
 
 # Compile for x86_64 (Intel)
 swiftc -parse-as-library -o "$APP_PATH/Contents/MacOS/ClaudeUsageBar_x86_64" \
-    ClaudeUsageBar.swift \
+    ClaudeUsageBar.swift MenuBarTitle.swift UsageSnapshot.swift \
     -framework SwiftUI \
     -framework AppKit \
     -framework WebKit \
@@ -65,29 +72,34 @@ echo -n "APPL????" > "$APP_PATH/Contents/PkgInfo"
 chmod 755 "$APP_PATH/Contents/MacOS/ClaudeUsageBar"
 
 # Clean any "detritus" that codesign rejects: extended attributes, ._files, .DS_Store
-xattr -cr "$APP_PATH"
-find "$APP_PATH" -name '._*' -delete 2>/dev/null
-find "$APP_PATH" -name '.DS_Store' -delete 2>/dev/null
-dot_clean "$APP_PATH" 2>/dev/null
+# (best effort: a failure here must not stop the build)
+xattr -cr "$APP_PATH" || true
+find "$APP_PATH" -name '._*' -delete 2>/dev/null || true
+find "$APP_PATH" -name '.DS_Store' -delete 2>/dev/null || true
+dot_clean "$APP_PATH" 2>/dev/null || true
 
-# Sign with Developer ID certificate. NEVER silently fall back to ad-hoc — that
-# fails notarization later. If real signing fails, error out loudly.
-DEVELOPER_ID="Developer ID Application: Linkko Technology Pte Ltd (Q467HQ5432)"
-if codesign --force --deep --options runtime --sign "$DEVELOPER_ID" "$APP_PATH"; then
-    echo "✅ App signed with Developer ID"
-    if codesign --verify --verbose=2 "$APP_PATH" 2>&1 | grep -q "valid on disk"; then
+# Sign ad-hoc by default ("-"); set SIGN_IDENTITY to a real identity (e.g. a Developer ID
+# Application certificate) to sign for distribution. The hardened runtime is only
+# enabled for a real identity.
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+SIGN_OPTIONS=()
+if [ "$SIGN_IDENTITY" != "-" ]; then
+    SIGN_OPTIONS=(--options runtime)
+fi
+if codesign --force --deep ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_IDENTITY" "$APP_PATH"; then
+    echo "✅ App signed with identity: $SIGN_IDENTITY"
+    VERIFY_OUTPUT="$(codesign --verify --verbose=2 "$APP_PATH" 2>&1 || true)"
+    if grep -q "valid on disk" <<< "$VERIFY_OUTPUT"; then
         echo "✅ Signature verified"
     else
         echo "❌ Signature verification failed — fix before shipping" >&2
         exit 1
     fi
 else
-    echo "❌ Developer ID signing failed. NOT falling back to ad-hoc (would break notarization)." >&2
+    echo "❌ Signing with identity '$SIGN_IDENTITY' failed." >&2
     echo "   Fix the cause above (often: stale xattrs / ._files / cert not in keychain) and re-run." >&2
     exit 1
 fi
 
 echo "Build successful!"
 echo "App bundle created at: $APP_PATH"
-echo "Launching app..."
-open "$APP_PATH"

@@ -164,7 +164,8 @@ struct PaceTooltip: View {
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var popover: NSPopover!
-    var usageManager: UsageManager!
+    var usageManager: UsageManager!          // slot 0 (shortcut and login-item settings)
+    var usageManagers: [UsageManager] = []   // one manager per account slot
     var statusManager: StatusManager!
     var updateManager: UpdateManager!
     var eventMonitor: Any?
@@ -190,7 +191,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Initialize managers
-        usageManager = UsageManager(statusItem: statusItem, delegate: self)
+        usageManagers = [
+            UsageManager(slot: 0, statusItem: statusItem, delegate: self),
+            UsageManager(slot: 1, statusItem: statusItem, delegate: self)
+        ]
+        usageManager = usageManagers[0]
         statusManager = StatusManager()
         updateManager = UpdateManager()
 
@@ -199,8 +204,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Initial guess; SwiftUI's intrinsic size (capped at 600) will drive the actual size.
         popover.contentSize = NSSize(width: 360, height: 320)
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: UsageView(
-            usageManager: usageManager,
+        popover.contentViewController = NSHostingController(rootView: AccountsRootView(
+            managers: usageManagers,
             statusManager: statusManager,
             updateManager: updateManager
         ))
@@ -224,13 +229,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Fetch initial data
-        usageManager.fetchUsage()
+        usageManagers.forEach { $0.fetchUsage() }
         statusManager.fetch()
         updateManager.fetch()
 
         // Usage + Anthropic status are time-sensitive — poll every 5 min.
         Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
-            self.usageManager.fetchUsage()
+            self.usageManagers.forEach { $0.fetchUsage() }
             self.statusManager.fetch()
         }
 
@@ -401,7 +406,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if let button = statusItem.button {
             // Force UI refresh by updating percentages
             DispatchQueue.main.async {
-                self.usageManager.updatePercentages()
+                self.usageManagers.forEach { $0.updatePercentages() }
             }
 
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -425,7 +430,49 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func updateStatusIcon(percentage: Int) {
+    /// Recomputes the menu bar icon colour and title from every configured account.
+    /// Only managers with a pasted cookie take part; an expired account has no percent.
+    func refreshStatusItem() {
+        let configured = usageManagers.filter { $0.hasCookie }
+        let entries = configured.map {
+            (label: $0.label, percent: $0.authExpired ? nil : Optional($0.menuBarPercent), resets: $0.limitResetsLeft)
+        }
+        let highest = entries.compactMap { $0.percent }.max() ?? 0
+        updateStatusIcon(percentage: highest, title: menuBarTitle(entries))
+        writeUsageSnapshot()
+    }
+
+    /// Rewrites ~/Library/Application Support/ClaudeUsageBar/usage-snapshot.json for KEL Pulse
+    /// (contract in UsageSnapshot.swift). Directory 0700, temp file 0600, then an atomic rename.
+    /// Never contains a cookie or header value; a failure is only logged.
+    func writeUsageSnapshot() {
+        let inputs = usageManagers.filter { $0.hasCookie }.map { $0.snapshotInput() }
+        do {
+            let data = try usageSnapshotJSON(inputs, writtenAt: Date())
+            let fm = FileManager.default
+            let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                  appropriateFor: nil, create: true)
+            let dir = base.appendingPathComponent("ClaudeUsageBar", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            let tmp = dir.appendingPathComponent("usage-snapshot.json.tmp")
+            let final = dir.appendingPathComponent("usage-snapshot.json")
+            try? fm.removeItem(at: tmp)
+            guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                NSLog("❌ Snapshot: could not create temp file")
+                return
+            }
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+            if rename(tmp.path, final.path) != 0 {
+                NSLog("❌ Snapshot: rename failed (errno \(errno))")
+            }
+        } catch {
+            NSLog("❌ Snapshot: \(error.localizedDescription)")
+        }
+    }
+
+    func updateStatusIcon(percentage: Int, title: String? = nil) {
         guard let button = statusItem.button else { return }
 
         // Determine color based on percentage
@@ -443,7 +490,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Set image and title
         button.image = sparkIcon
-        button.title = " \(percentage)%"
+        button.title = title ?? " \(percentage)%"
     }
 
     func createSparkIcon(color: NSColor) -> NSImage {
@@ -551,17 +598,89 @@ class UsageManager: ObservableObject {
     @Published var shortcutEnabled: Bool = true
     @Published var paceMarkerEnabled: Bool = false
 
+    // Account slot (0 or 1). Slot 0 keeps the legacy UserDefaults keys so an existing
+    // cookie and notification threshold carry over without migration.
+    let slot: Int
+    @Published var label: String = ""
+    // True after a 401/403 on /usage; cleared by the next 200.
+    @Published var authExpired: Bool = false
+
     private var statusItem: NSStatusItem?
     private var sessionCookie: String = ""
     private weak var delegate: AppDelegate?
     private var lastNotifiedThreshold: Int = 0
+    private var settingsObserver: NSObjectProtocol?
 
-    init(statusItem: NSStatusItem?, delegate: AppDelegate? = nil) {
+    // Posted after saveSettings() so every manager reloads the global settings.
+    static let settingsChangedNotification = Notification.Name("ClaudeUsageSettingsChanged")
+
+    private var cookieKey: String { slot == 0 ? "claude_session_cookie" : "claude_session_cookie_\(slot)" }
+    private var thresholdKey: String { slot == 0 ? "last_notified_threshold" : "last_notified_threshold_\(slot)" }
+    private var labelKey: String { "account_label_\(slot)" }
+    private var defaultLabel: String { slot == 0 ? "Work" : "Personal" }
+
+    // Org id used for the last fetch (from lastActiveOrg or bootstrap); read by the snapshot.
+    private(set) var orgId: String?
+
+    var storedCookie: String { sessionCookie }
+    var hasCookie: Bool { !sessionCookie.isEmpty }
+
+    // Percent shown in the menu bar. Plans without a 5-hour limit follow the weekly limit.
+    var menuBarPercent: Int {
+        hasSession
+            ? Int((Double(sessionUsage) / Double(sessionLimit)) * 100)
+            : Int((Double(weeklyUsage) / Double(weeklyLimit)) * 100)
+    }
+
+    init(slot: Int = 0, statusItem: NSStatusItem?, delegate: AppDelegate? = nil) {
+        self.slot = slot
         self.statusItem = statusItem
         self.delegate = delegate
         loadSessionCookie()
+        loadLabel()
         loadSettings()
         checkAccessibilityStatus()
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: UsageManager.settingsChangedNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self = self, (note.object as AnyObject?) !== self else { return }
+            self.loadSettings()
+        }
+    }
+
+    deinit {
+        if let observer = settingsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Plain-value view of this account for the usage snapshot (no cookie, no headers).
+    func snapshotInput() -> SnapshotAccountInput {
+        SnapshotAccountInput(
+            slot: slot, label: label, orgId: orgId,
+            fetchedAt: hasFetchedData ? lastUpdated : nil,
+            authExpired: authExpired, error: errorMessage,
+            hasSession: hasSession, sessionPercent: sessionUsage, sessionResetsAt: sessionResetsAt,
+            weeklyPercent: weeklyUsage, weeklyResetsAt: weeklyResetsAt,
+            hasWeeklySonnet: hasWeeklySonnet, sonnetPercent: weeklySonnetUsage, sonnetResetsAt: weeklySonnetResetsAt,
+            hasWeeklyFable: hasWeeklyFable, fablePercent: weeklyFableUsage, fableResetsAt: weeklyFableResetsAt,
+            extraSpentMinor: extraSpentMinor, extraLimitMinor: extraLimitMinor, currency: creditCurrency,
+            limitResets: limitResetGrants.map {
+                SnapshotLimitReset(title: $0.title, count: $0.count, expiresAt: $0.expiresAt)
+            })
+    }
+
+    func loadLabel() {
+        let saved = UserDefaults.standard.string(forKey: labelKey)?.trimmingCharacters(in: .whitespaces) ?? ""
+        label = saved.isEmpty ? defaultLabel : saved
+    }
+
+    func saveLabel() {
+        let trimmed = label.trimmingCharacters(in: .whitespaces)
+        label = trimmed.isEmpty ? defaultLabel : trimmed
+        UserDefaults.standard.set(label, forKey: labelKey)
+        UserDefaults.standard.synchronize()
+        delegate?.refreshStatusItem()
     }
 
     func checkAccessibilityStatus() {
@@ -569,7 +688,7 @@ class UsageManager: ObservableObject {
     }
 
     func loadSessionCookie() {
-        if let savedCookie = UserDefaults.standard.string(forKey: "claude_session_cookie") {
+        if let savedCookie = UserDefaults.standard.string(forKey: cookieKey) {
             sessionCookie = savedCookie
         }
     }
@@ -604,7 +723,7 @@ class UsageManager: ObservableObject {
         } else {
             openAtLogin = UserDefaults.standard.bool(forKey: "open_at_login")
         }
-        lastNotifiedThreshold = UserDefaults.standard.integer(forKey: "last_notified_threshold")
+        lastNotifiedThreshold = UserDefaults.standard.integer(forKey: thresholdKey)
         // Default shortcut to enabled if not previously set
         if UserDefaults.standard.object(forKey: "shortcut_enabled") == nil {
             shortcutEnabled = true
@@ -623,6 +742,7 @@ class UsageManager: ObservableObject {
         UserDefaults.standard.set(shortcutEnabled, forKey: "shortcut_enabled")
         UserDefaults.standard.set(paceMarkerEnabled, forKey: "pace_marker_enabled")
         UserDefaults.standard.synchronize()
+        NotificationCenter.default.post(name: UsageManager.settingsChangedNotification, object: self)
     }
 
     // Actually register/unregister the app as a macOS login item.
@@ -647,7 +767,7 @@ class UsageManager: ObservableObject {
     func saveSessionCookie(_ cookie: String) {
         NSLog("ClaudeUsage: Saving cookie, length: \(cookie.count)")
         sessionCookie = cookie
-        UserDefaults.standard.set(cookie, forKey: "claude_session_cookie")
+        UserDefaults.standard.set(cookie, forKey: cookieKey)
         UserDefaults.standard.synchronize()
         NSLog("ClaudeUsage: Cookie saved successfully")
     }
@@ -655,7 +775,7 @@ class UsageManager: ObservableObject {
     func clearSessionCookie() {
         NSLog("ClaudeUsage: Clearing cookie")
         sessionCookie = ""
-        UserDefaults.standard.removeObject(forKey: "claude_session_cookie")
+        UserDefaults.standard.removeObject(forKey: cookieKey)
         UserDefaults.standard.synchronize()
 
         // Reset all data
@@ -681,11 +801,12 @@ class UsageManager: ObservableObject {
         hasWeeklySonnet = false
         hasWeeklyFable = false
         errorMessage = nil
+        authExpired = false
         lastNotifiedThreshold = 0
-        UserDefaults.standard.set(0, forKey: "last_notified_threshold")
+        UserDefaults.standard.set(0, forKey: thresholdKey)
 
-        // Update status bar to show 0%
-        delegate?.updateStatusIcon(percentage: 0)
+        // Refresh the menu bar (this account no longer takes part in it)
+        delegate?.refreshStatusItem()
 
         NSLog("ClaudeUsage: Cookie cleared, data reset")
     }
@@ -751,6 +872,7 @@ class UsageManager: ObservableObject {
                 return
             }
 
+            DispatchQueue.main.async { self.orgId = orgId }
             self.fetchUsageWithOrgId(orgId)
             self.fetchExtraUsage(orgId)
             self.fetchFreeCredits(orgId)
@@ -782,6 +904,8 @@ class UsageManager: ObservableObject {
                 self.limitResetGrants = grants
                 self.limitResetsLeft = grants.reduce(0) { $0 + $1.count }
                 NSLog("🔄 Limit resets available: \(self.limitResetsLeft)")
+                // Show the ↻N badge now instead of waiting for the next /usage answer.
+                self.delegate?.refreshStatusItem()
             }
         }.resume()
     }
@@ -878,6 +1002,7 @@ class UsageManager: ObservableObject {
                 }
                 self.hasCreditUsage = spent > 0
                 NSLog("💳 Extra usage: \(spent)/\(limit) \(self.creditCurrency)")
+                self.delegate?.writeUsageSnapshot()
             }
         }.resume()
     }
@@ -931,7 +1056,11 @@ class UsageManager: ObservableObject {
                 }
 
                 if httpResponse.statusCode == 200, let data = data {
+                    self?.authExpired = false
                     self?.parseUsageData(data)
+                } else if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+                    self?.authExpired = true
+                    self?.errorMessage = "\(self?.label ?? "Account"): cookie expired — paste a new one"
                 } else {
                     self?.errorMessage = "HTTP \(httpResponse.statusCode)"
                 }
@@ -1078,12 +1207,10 @@ class UsageManager: ObservableObject {
 
     func updateStatusBar() {
         // Plans without a 5-hour limit follow the weekly limit instead.
-        let percent = hasSession
-            ? Int((Double(sessionUsage) / Double(sessionLimit)) * 100)
-            : Int((Double(weeklyUsage) / Double(weeklyLimit)) * 100)
+        let percent = menuBarPercent
 
-        // Update the icon color
-        delegate?.updateStatusIcon(percentage: percent)
+        // Update the icon color and title (covers every account)
+        delegate?.refreshStatusItem()
 
         // Check for notification thresholds
         checkNotificationThresholds(percentage: percent)
@@ -1105,7 +1232,7 @@ class UsageManager: ObservableObject {
                 sendNotification(percentage: percentage, threshold: threshold)
                 lastNotifiedThreshold = threshold
                 // Persist the threshold
-                UserDefaults.standard.set(lastNotifiedThreshold, forKey: "last_notified_threshold")
+                UserDefaults.standard.set(lastNotifiedThreshold, forKey: thresholdKey)
                 UserDefaults.standard.synchronize()
             }
         }
@@ -1115,7 +1242,7 @@ class UsageManager: ObservableObject {
             let newThreshold = thresholds.filter { $0 <= percentage }.last ?? 0
             NSLog("🔄 Resetting notification threshold from \(lastNotifiedThreshold)% to \(newThreshold)%")
             lastNotifiedThreshold = newThreshold
-            UserDefaults.standard.set(lastNotifiedThreshold, forKey: "last_notified_threshold")
+            UserDefaults.standard.set(lastNotifiedThreshold, forKey: thresholdKey)
             UserDefaults.standard.synchronize()
         }
     }
@@ -1123,7 +1250,10 @@ class UsageManager: ObservableObject {
     func sendNotification(percentage: Int, threshold: Int) {
         let notification = NSUserNotification()
         notification.title = "Claude Usage Alert"
-        notification.informativeText = "You've reached \(percentage)% of your \(hasSession ? "5-hour session" : "weekly") limit"
+        // Name the account only when a second one is configured.
+        let secondConfigured = delegate?.usageManagers.contains { $0.slot == 1 && $0.hasCookie } ?? false
+        let prefix = secondConfigured ? "\(label): " : ""
+        notification.informativeText = "\(prefix)You've reached \(percentage)% of your \(hasSession ? "5-hour session" : "weekly") limit"
         notification.soundName = NSUserNotificationDefaultSoundName
 
         NSUserNotificationCenter.default.deliver(notification)
@@ -1773,6 +1903,38 @@ private struct ContentHeightKey: PreferenceKey {
     }
 }
 
+/// Popover root: an always-visible account switcher above one UsageView per account.
+struct AccountsRootView: View {
+    let managers: [UsageManager]
+    @ObservedObject private var first: UsageManager
+    @ObservedObject private var second: UsageManager
+    @ObservedObject var statusManager: StatusManager
+    @ObservedObject var updateManager: UpdateManager
+    @State private var selected: String = "0"
+
+    init(managers: [UsageManager], statusManager: StatusManager, updateManager: UpdateManager) {
+        precondition(managers.count == 2, "AccountsRootView expects exactly two account slots")
+        self.managers = managers
+        _first = ObservedObject(wrappedValue: managers[0])
+        _second = ObservedObject(wrappedValue: managers[1])
+        self.statusManager = statusManager
+        self.updateManager = updateManager
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ChoicePills(selection: $selected,
+                        options: [(first.label, "0"), (second.label, "1")])
+                .padding(.top, 10)
+                .padding(.bottom, 2)
+            UsageView(usageManager: managers[Int(selected) ?? 0],
+                      statusManager: statusManager,
+                      updateManager: updateManager)
+                .id(selected)
+        }
+    }
+}
+
 struct UsageView: View {
     @ObservedObject var usageManager: UsageManager
     @ObservedObject var statusManager: StatusManager
@@ -1819,7 +1981,11 @@ struct UsageView: View {
             .onReceive(minuteTicker) { now = $0 }
             .onAppear {
                 now = Date()
-                if let savedCookie = UserDefaults.standard.string(forKey: "claude_session_cookie") {
+                let savedCookie = usageManager.storedCookie
+                if savedCookie.isEmpty {
+                    // Nothing pasted for this account yet: open the cookie section.
+                    showingCookieInput = true
+                } else {
                     sessionCookieInput = String(savedCookie.prefix(20)) + "..."
                 }
                 usageManager.updatePercentages()
@@ -2061,7 +2227,7 @@ struct UsageView: View {
 
             // Usage credits (pay-as-you-go). Only shown once credits are actually
             // used; links out to manage credits on claude.ai.
-            if usageManager.hasCreditUsage || usageManager.freeCreditsMinor > 0 {
+            if usageManager.hasCreditUsage || usageManager.freeCreditsMinor > 0 || usageManager.extraLimitMinor > 0 {
                 let spentMinor = usageManager.extraSpentMinor
                 let limitMinor = usageManager.extraLimitMinor
                 let pct = limitMinor > 0 ? Double(spentMinor) / Double(limitMinor) : 0
@@ -2097,8 +2263,8 @@ struct UsageView: View {
                         return "Resets \(f.string(from: d))"
                     }
 
-                    // Spend vs monthly limit — only when there's actual spend.
-                    if usageManager.hasCreditUsage {
+                    // Spend vs monthly limit — when there's actual spend or a monthly limit.
+                    if usageManager.hasCreditUsage || limitMinor > 0 {
                         if limitMinor > 0 {
                             UsageBar(value: min(pct, 1.0),
                                      color: colorForPercentage(pct))
@@ -2133,7 +2299,7 @@ struct UsageView: View {
             if usageManager.hasFetchedData && usageManager.limitResetsLeft > 0 {
                 resetRow(usageManager.limitResetGrants)
             } else if usageManager.hasFetchedData
-                        && !(usageManager.hasCreditUsage || usageManager.freeCreditsMinor > 0) {
+                        && !(usageManager.hasCreditUsage || usageManager.freeCreditsMinor > 0 || usageManager.extraLimitMinor > 0) {
                 Text("No extra usage")
                     .font(.caption2)
                     .foregroundColor(Color.secondaryText)
@@ -2323,6 +2489,15 @@ struct UsageView: View {
                     .foregroundColor(Color.secondaryText)
 
                     VStack(alignment: .leading, spacing: 4) {
+                        Text("Account name:")
+                            .font(.caption2)
+                            .foregroundColor(Color.secondaryText)
+                        TextField("Account name", text: $usageManager.label)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Paste full cookie string:")
                             .font(.caption2)
                             .foregroundColor(Color.secondaryText)
@@ -2334,8 +2509,13 @@ struct UsageView: View {
                             HStack(spacing: 8) {
                                 Button("Save Cookie & Fetch") {
                                     NSLog("ClaudeUsage: Save clicked, input length: \(sessionCookieInput.count)")
+                                    usageManager.saveLabel()
                                     if sessionCookieInput.isEmpty {
                                         usageManager.errorMessage = "Cookie field is empty!"
+                                    } else if sessionCookieInput == String(usageManager.storedCookie.prefix(20)) + "..." {
+                                        // The field still shows the masked stored cookie: keep the
+                                        // stored value (only the name may have changed) and refetch.
+                                        usageManager.fetchUsage()
                                     } else {
                                         usageManager.saveSessionCookie(sessionCookieInput)
                                         usageManager.fetchUsage()
