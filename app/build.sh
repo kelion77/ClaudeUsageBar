@@ -78,10 +78,21 @@ find "$APP_PATH" -name '._*' -delete 2>/dev/null || true
 find "$APP_PATH" -name '.DS_Store' -delete 2>/dev/null || true
 dot_clean "$APP_PATH" 2>/dev/null || true
 
-# Sign ad-hoc by default ("-"); set SIGN_IDENTITY to a real identity (e.g. a Developer ID
-# Application certificate) to sign for distribution. The hardened runtime is only
-# enabled for a real identity.
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+# Signing identity: SIGN_IDENTITY if set, else the local "ClaudeUsageBar Local" identity when
+# it exists, else ad-hoc ("-"). Set it to a real identity (e.g. a Developer ID Application
+# certificate) to sign for distribution. The hardened runtime is only enabled for a real
+# identity.
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+    # Prefer the stable local identity (keeps the Accessibility permission across
+    # rebuilds); fall back to ad-hoc when it is not in the keychain.
+    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    if grep -q '"ClaudeUsageBar Local"' <<< "$IDENTITIES"; then
+        SIGN_IDENTITY="ClaudeUsageBar Local"
+    else
+        SIGN_IDENTITY="-"
+    fi
+fi
 SIGN_OPTIONS=()
 if [ "$SIGN_IDENTITY" != "-" ]; then
     SIGN_OPTIONS=(--options runtime)

@@ -204,8 +204,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Initial guess; SwiftUI's intrinsic size (capped at 600) will drive the actual size.
         popover.contentSize = NSSize(width: 360, height: 320)
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: AccountsRootView(
-            managers: usageManagers,
+        popover.contentViewController = NSHostingController(rootView: UsageView(
+            primary: usageManagers[0],
+            secondary: usageManagers[1],
             statusManager: statusManager,
             updateManager: updateManager
         ))
@@ -435,7 +436,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func refreshStatusItem() {
         let configured = usageManagers.filter { $0.hasCookie }
         let entries = configured.map {
-            (label: $0.label, percent: $0.authExpired ? nil : Optional($0.menuBarPercent), resets: $0.limitResetsLeft)
+            (label: $0.label, percent: $0.authExpired ? nil : Optional($0.menuBarPercent))
         }
         let highest = entries.compactMap { $0.percent }.max() ?? 0
         updateStatusIcon(percentage: highest, title: menuBarTitle(entries))
@@ -625,11 +626,17 @@ class UsageManager: ObservableObject {
     var storedCookie: String { sessionCookie }
     var hasCookie: Bool { !sessionCookie.isEmpty }
 
-    // Percent shown in the menu bar. Plans without a 5-hour limit follow the weekly limit.
+    // Percent used of each limit. Plans without a 5-hour limit have no session percent.
+    private var sessionPercentUsed: Int? {
+        hasSession ? Int((Double(sessionUsage) / Double(sessionLimit)) * 100) : nil
+    }
+    private var weeklyPercentUsed: Int {
+        Int((Double(weeklyUsage) / Double(weeklyLimit)) * 100)
+    }
+
+    // Percent shown in the menu bar: the most constrained limit (the highest percent used).
     var menuBarPercent: Int {
-        hasSession
-            ? Int((Double(sessionUsage) / Double(sessionLimit)) * 100)
-            : Int((Double(weeklyUsage) / Double(weeklyLimit)) * 100)
+        mostConstrainedPercent(session: sessionPercentUsed, weekly: weeklyPercentUsed)
     }
 
     init(slot: Int = 0, statusItem: NSStatusItem?, delegate: AppDelegate? = nil) {
@@ -904,8 +911,7 @@ class UsageManager: ObservableObject {
                 self.limitResetGrants = grants
                 self.limitResetsLeft = grants.reduce(0) { $0 + $1.count }
                 NSLog("🔄 Limit resets available: \(self.limitResetsLeft)")
-                // Show the ↻N badge now instead of waiting for the next /usage answer.
-                self.delegate?.refreshStatusItem()
+                self.delegate?.writeUsageSnapshot()
             }
         }.resume()
     }
@@ -1253,7 +1259,9 @@ class UsageManager: ObservableObject {
         // Name the account only when a second one is configured.
         let secondConfigured = delegate?.usageManagers.contains { $0.slot == 1 && $0.hasCookie } ?? false
         let prefix = secondConfigured ? "\(label): " : ""
-        notification.informativeText = "\(prefix)You've reached \(percentage)% of your \(hasSession ? "5-hour session" : "weekly") limit"
+        // Name the window that produced the menu bar percent (session when it is at least the weekly one).
+        let sessionLeads = sessionPercentUsed.map { $0 >= weeklyPercentUsed } ?? false
+        notification.informativeText = "\(prefix)You've reached \(percentage)% of your \(sessionLeads ? "5-hour session" : "weekly") limit"
         notification.soundName = NSUserNotificationDefaultSoundName
 
         NSUserNotificationCenter.default.deliver(notification)
@@ -1903,42 +1911,14 @@ private struct ContentHeightKey: PreferenceKey {
     }
 }
 
-/// Popover root: an always-visible account switcher above one UsageView per account.
-struct AccountsRootView: View {
-    let managers: [UsageManager]
-    @ObservedObject private var first: UsageManager
-    @ObservedObject private var second: UsageManager
-    @ObservedObject var statusManager: StatusManager
-    @ObservedObject var updateManager: UpdateManager
-    @State private var selected: String = "0"
-
-    init(managers: [UsageManager], statusManager: StatusManager, updateManager: UpdateManager) {
-        precondition(managers.count == 2, "AccountsRootView expects exactly two account slots")
-        self.managers = managers
-        _first = ObservedObject(wrappedValue: managers[0])
-        _second = ObservedObject(wrappedValue: managers[1])
-        self.statusManager = statusManager
-        self.updateManager = updateManager
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ChoicePills(selection: $selected,
-                        options: [(first.label, "0"), (second.label, "1")])
-                .padding(.top, 10)
-                .padding(.bottom, 2)
-            UsageView(usageManager: managers[Int(selected) ?? 0],
-                      statusManager: statusManager,
-                      updateManager: updateManager)
-                .id(selected)
-        }
-    }
-}
-
 struct UsageView: View {
-    @ObservedObject var usageManager: UsageManager
+    // Slot 0 (Session and Weekly bars, global settings) and slot 1 (Weekly bar only).
+    @ObservedObject var primary: UsageManager
+    @ObservedObject var secondary: UsageManager
     @ObservedObject var statusManager: StatusManager
     @ObservedObject var updateManager: UpdateManager
+    // Slot the cookie section acts on: "0" or "1".
+    @State private var cookieSlot: String = "0"
     @State private var sessionCookieInput: String = ""
     @State private var showingCookieInput: Bool = false
     @State private var showingSettings: Bool = false
@@ -1951,6 +1931,17 @@ struct UsageView: View {
     private let minuteTicker = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     private let maxPopupHeight: CGFloat = 600
+
+    // Slot 0 owns the Session/Weekly bars and the global settings.
+    private var usageManager: UsageManager { primary }
+    // The account the cookie section currently acts on.
+    private var cookieManager: UsageManager { cookieSlot == "1" ? secondary : primary }
+
+    /// Fills the paste field with the masked stored cookie of the chosen slot (empty when none).
+    private func loadCookieInput() {
+        let saved = cookieManager.storedCookie
+        sessionCookieInput = saved.isEmpty ? "" : String(saved.prefix(20)) + "..."
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -1981,14 +1972,16 @@ struct UsageView: View {
             .onReceive(minuteTicker) { now = $0 }
             .onAppear {
                 now = Date()
-                let savedCookie = usageManager.storedCookie
-                if savedCookie.isEmpty {
-                    // Nothing pasted for this account yet: open the cookie section.
+                if primary.storedCookie.isEmpty {
+                    // Nothing pasted for the first account yet: open the cookie section.
                     showingCookieInput = true
-                } else {
-                    sessionCookieInput = String(savedCookie.prefix(20)) + "..."
                 }
-                usageManager.updatePercentages()
+                loadCookieInput()
+                primary.updatePercentages()
+                secondary.updatePercentages()
+            }
+            .onChange(of: cookieSlot) { _ in
+                loadCookieInput()
             }
             .onChange(of: showingSettings) { isOpen in
                 if isOpen {
@@ -2147,291 +2140,58 @@ struct UsageView: View {
                     .foregroundColor(Color.secondaryText)
             }
 
-            // Weekly Sonnet Usage (only show if available)
-            if usageManager.hasWeeklySonnet && usageManager.hasFetchedData {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Weekly Sonnet (7 day)")
-                            .font(.subheadline)
-                        Spacer()
-                        if let resetTime = usageManager.weeklySonnetResetsAt {
-                            Text(resetText(resetTime)).help(resetHelp(resetTime))
-                                .font(.caption)
-                                .foregroundColor(Color.secondaryText)
-                        }
-                    }
-
-                    UsageBar(value: usageManager.weeklySonnetPercentage,
-                             color: colorForPercentage(usageManager.weeklySonnetPercentage),
-                             pace: paceMarker(used: usageManager.weeklySonnetPercentage, resetsAt: usageManager.weeklySonnetResetsAt, window: PaceWindow.weekly))
-
-                    Text("\(Int(usageManager.weeklySonnetPercentage * 100))% used")
-                        .font(.caption)
-                        .foregroundColor(Color.secondaryText)
-                }
             }
 
-            // Weekly Fable Usage — only surfaced once usage is above 1%
-            // (new model, counted separately; hidden while idle to avoid clutter).
-            if usageManager.hasWeeklyFable && usageManager.hasFetchedData && usageManager.weeklyFableUsage >= 1 {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Weekly Fable (7 day)")
-                            .font(.subheadline)
-                        Spacer()
-                        if let resetTime = usageManager.weeklyFableResetsAt {
-                            Text(resetText(resetTime)).help(resetHelp(resetTime))
-                                .font(.caption)
-                                .foregroundColor(Color.secondaryText)
-                        }
-                    }
-
-                    UsageBar(value: usageManager.weeklyFablePercentage,
-                             color: colorForPercentage(usageManager.weeklyFablePercentage),
-                             pace: paceMarker(used: usageManager.weeklyFablePercentage, resetsAt: usageManager.weeklyFableResetsAt, window: PaceWindow.weekly))
-
-                    Text("\(Int(usageManager.weeklyFablePercentage * 100))% used")
+            // Second account: weekly bar only. Hidden without a cookie; an expired cookie
+            // shows the expired text in place of the bar.
+            if secondary.hasCookie {
+                if secondary.authExpired {
+                    Text("\(secondary.label): cookie expired — paste a new one")
                         .font(.caption)
-                        .foregroundColor(Color.secondaryText)
-                }
-            }
-
-            // Claude session credits: shown from the first cent used; hidden while
-            // untouched or when the account has no allowance.
-            if usageManager.sessionCreditsLimit > 0, usageManager.sessionCreditsUsed >= 0.01 {
-                let used = usageManager.sessionCreditsUsed
-                let limit = usageManager.sessionCreditsLimit
-                let left = max(0, limit - used)
-                let money: (Double) -> String = { v in
-                    v == v.rounded() ? String(format: "$%.0f", v) : String(format: "$%.2f", v)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Claude session credits")
-                            .font(.subheadline)
-                        Spacer()
-                        if let resetTime = usageManager.sessionCreditsResetsAt {
-                            Text(resetText(resetTime)).help(resetHelp(resetTime))
-                                .font(.caption)
-                                .foregroundColor(Color.secondaryText)
-                        }
-                    }
-
-                    UsageBar(value: used / limit, color: colorForPercentage(used / limit))
-
-                    Text("\(money(left)) of \(money(limit)) left")
-                        .font(.caption)
-                        .foregroundColor(Color.secondaryText)
-                }
-            }
-
-            // Usage credits (pay-as-you-go). Only shown once credits are actually
-            // used; links out to manage credits on claude.ai.
-            if usageManager.hasCreditUsage || usageManager.freeCreditsMinor > 0 || usageManager.extraLimitMinor > 0 {
-                let spentMinor = usageManager.extraSpentMinor
-                let limitMinor = usageManager.extraLimitMinor
-                let pct = limitMinor > 0 ? Double(spentMinor) / Double(limitMinor) : 0
-                let pctInt = Int((pct * 100).rounded())
-                // Show the exact % up to the limit; once over, just say "over limit".
-                let pctLabel = pctInt > 100 ? "over limit" : "\(pctInt)%"
-                let fmt: (Int) -> String = { minor in
-                    let v = Double(minor) / 100.0
-                    return usageManager.creditCurrency == "USD"
-                        ? String(format: "$%.2f", v)
-                        : String(format: "%@ %.2f", usageManager.creditCurrency, v)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Extra usage")
-                            .font(.subheadline)
-                        Spacer()
-                        Button(action: {
-                            if let url = URL(string: "https://claude.ai/new#settings/usage") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }) {
-                            Text("Manage →")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.accentColor)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-
-                    // Reset date, shortened (e.g. "Resets Aug 1") so it fits inline.
-                    let shortReset: String? = usageManager.extraResetsAt.map { d in
-                        let f = DateFormatter(); f.dateFormat = "MMM d"
-                        return "Resets \(f.string(from: d))"
-                    }
-
-                    // Spend vs monthly limit — when there's actual spend or a monthly limit.
-                    if usageManager.hasCreditUsage || limitMinor > 0 {
-                        if limitMinor > 0 {
-                            UsageBar(value: min(pct, 1.0),
-                                     color: colorForPercentage(pct))
-                        }
+                        .foregroundColor(.orange)
+                } else if secondary.hasFetchedData {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text(limitMinor > 0
-                                 ? "\(fmt(spentMinor)) of \(fmt(limitMinor)) · \(pctLabel)"
-                                 : "\(fmt(spentMinor)) spent")
-                                .font(.caption)
-                                .foregroundColor(Color.secondaryText)
+                            Text("\(secondary.label) · Weekly (7 day)")
+                                .font(.subheadline)
                             Spacer()
-                            if let r = shortReset {
-                                Text(r)
+                            if let resetTime = secondary.weeklyResetsAt {
+                                Text(resetText(resetTime)).help(resetHelp(resetTime))
                                     .font(.caption)
                                     .foregroundColor(Color.secondaryText)
                             }
                         }
-                    }
 
-                    if usageManager.freeCreditsMinor > 0 {
-                        Text("\(fmt(usageManager.freeCreditsMinor)) free credits left")
-                            .font(.caption2)
+                        UsageBar(value: secondary.weeklyPercentage,
+                                 color: colorForPercentage(secondary.weeklyPercentage),
+                                 pace: paceMarker(used: secondary.weeklyPercentage, resetsAt: secondary.weeklyResetsAt, window: PaceWindow.weekly))
+
+                        Text("\(Int(secondary.weeklyPercentage * 100))% used")
+                            .font(.caption)
                             .foregroundColor(Color.secondaryText)
-                            .opacity(0.85)
                     }
+                } else if let error = secondary.errorMessage {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.orange)
                 }
             }
 
-            // Discreet info line: available limit resets when there are any (as in
-            // CodexUsageBar), else "No extra usage" when none is being consumed.
-            // Idle Fable shows nothing at all (its bar just stays hidden).
-            if usageManager.hasFetchedData && usageManager.limitResetsLeft > 0 {
-                resetRow(usageManager.limitResetGrants)
-            } else if usageManager.hasFetchedData
-                        && !(usageManager.hasCreditUsage || usageManager.freeCreditsMinor > 0 || usageManager.extraLimitMinor > 0) {
-                Text("No extra usage")
-                    .font(.caption2)
-                    .foregroundColor(Color.secondaryText)
-                    .opacity(0.6)
+            // Banked limit resets per account, right above "Last updated".
+            let resetLines: [String] = [primary, secondary].compactMap { m in
+                guard m.hasCookie, m.limitResetsLeft > 0 else { return nil }
+                let summary = resetSummary(m.limitResetGrants.map { (count: $0.count, expiresAt: $0.expiresAt) })
+                return "\(m.label)  \(summary)"
             }
-            }
-
-            if statusManager.hasFetched {
-                Divider()
-            }
-
-            // Anthropic service status (compact; expandable on issue)
-            if statusManager.hasFetched {
-                let effective = statusManager.effectiveIndicator
-                let filteredIncidents = statusManager.filteredIncidents
-                let filteredAffected = statusManager.filteredAffectedComponents
-                let hasIssue = effective != "none"
-                    && (!filteredIncidents.isEmpty || !filteredAffected.isEmpty)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    // Compact header row
-                    HStack(alignment: .top, spacing: 6) {
-                        Circle()
-                            .fill(statusColor(for: effective))
-                            .frame(width: 8, height: 8)
-                            .padding(.top, 4)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(effective == "none"
-                                 ? "All Claude services operational"
-                                 : statusManager.statusDescription)
-                                .font(.caption)
-                                .foregroundColor(Color.secondaryText)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text(statusContextLine(for: statusManager))
-                                .font(.system(size: 10))
-                                .foregroundColor(Color.secondaryText)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer()
-                        if hasIssue {
-                            Button(action: { showingStatusDetails.toggle() }) {
-                                HStack(spacing: 2) {
-                                    Text(showingStatusDetails ? "Hide" : "Details")
-                                    Image(systemName: showingStatusDetails ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 8))
-                                }
-                                .font(.caption2)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-
-                    // Expanded panel
-                    if hasIssue && showingStatusDetails {
-                        VStack(alignment: .leading, spacing: 12) {
-                            ForEach(filteredIncidents) { incident in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    // Title
-                                    Text(incident.name)
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .fixedSize(horizontal: false, vertical: true)
-
-                                    // Status badge + updated time
-                                    HStack(spacing: 8) {
-                                        Text(incident.status.uppercased())
-                                            .font(.system(size: 9, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(badgeColor(for: incident.status))
-                                            .cornerRadius(3)
-                                        if let updated = incident.updatedAt {
-                                            Text("Updated \(relativeTime(updated))")
-                                                .font(.caption2)
-                                                .foregroundColor(Color.secondaryText)
-                                        }
-                                    }
-
-                                    // Body
-                                    if !incident.latestUpdate.isEmpty {
-                                        Text(incident.latestUpdate)
-                                            .font(.caption)
-                                            .foregroundColor(.primary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                            .padding(.top, 2)
-                                    }
-                                }
-                            }
-
-                            // Affected components (when no formal incident)
-                            if filteredIncidents.isEmpty && !filteredAffected.isEmpty {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("Affected services")
-                                        .font(.caption2)
-                                        .fontWeight(.semibold)
-                                        .foregroundColor(Color.secondaryText)
-                                    ForEach(filteredAffected) { c in
-                                        HStack(spacing: 6) {
-                                            Circle()
-                                                .fill(Color.orange)
-                                                .frame(width: 5, height: 5)
-                                            Text(c.name).font(.caption2)
-                                            Spacer()
-                                            Text(componentLabel(c.status))
-                                                .font(.caption2)
-                                                .foregroundColor(Color.secondaryText)
-                                        }
-                                    }
-                                }
-                            }
-
-                            Divider()
-
-                            HStack {
-                                if let lastCheck = statusManager.lastUpdated {
-                                    Text("Checked \(relativeTime(lastCheck))")
-                                        .font(.caption2)
-                                        .foregroundColor(Color.secondaryText)
-                                }
-                                Spacer()
-                                Button(action: {
-                                    NSWorkspace.shared.open(URL(string: "https://status.claude.com")!)
-                                }) {
-                                    Text("Open status page →")
-                                        .font(.caption2)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                        .padding(10)
-                        .background(Color.orange.opacity(0.10))
-                        .cornerRadius(6)
+            if !resetLines.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Limit resets")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                    ForEach(resetLines, id: \.self) { line in
+                        Text(line)
+                            .font(.caption)
+                            .foregroundColor(Color.secondaryText)
                     }
                 }
             }
@@ -2445,7 +2205,8 @@ struct UsageView: View {
                     .foregroundColor(Color.secondaryText)
                 Spacer()
                 Button("Refresh") {
-                    usageManager.fetchUsage()
+                    primary.fetchUsage()
+                    secondary.fetchUsage()
                     statusManager.fetch()
                     updateManager.fetch()
                 }
@@ -2462,6 +2223,10 @@ struct UsageView: View {
 
             if showingCookieInput {
                 VStack(alignment: .leading, spacing: 8) {
+                    // The paste field, Save, Clear and the account name below act on this slot.
+                    ChoicePills(selection: $cookieSlot,
+                                options: [(primary.label, "0"), (secondary.label, "1")])
+
                     HStack {
                         Text("How to get your session cookie:")
                             .font(.caption)
@@ -2492,7 +2257,10 @@ struct UsageView: View {
                         Text("Account name:")
                             .font(.caption2)
                             .foregroundColor(Color.secondaryText)
-                        TextField("Account name", text: $usageManager.label)
+                        TextField("Account name", text: Binding(
+                            get: { cookieManager.label },
+                            set: { cookieManager.label = $0 }
+                        ))
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                     }
@@ -2508,31 +2276,38 @@ struct UsageView: View {
 
                             HStack(spacing: 8) {
                                 Button("Save Cookie & Fetch") {
-                                    NSLog("ClaudeUsage: Save clicked, input length: \(sessionCookieInput.count)")
-                                    usageManager.saveLabel()
+                                    NSLog("ClaudeUsage: Save clicked, slot \(cookieManager.slot), input length: \(sessionCookieInput.count)")
+                                    cookieManager.saveLabel()
                                     if sessionCookieInput.isEmpty {
-                                        usageManager.errorMessage = "Cookie field is empty!"
-                                    } else if sessionCookieInput == String(usageManager.storedCookie.prefix(20)) + "..." {
+                                        cookieManager.errorMessage = "Cookie field is empty!"
+                                    } else if sessionCookieInput == String(cookieManager.storedCookie.prefix(20)) + "..." {
                                         // The field still shows the masked stored cookie: keep the
                                         // stored value (only the name may have changed) and refetch.
-                                        usageManager.fetchUsage()
+                                        cookieManager.fetchUsage()
                                     } else {
-                                        usageManager.saveSessionCookie(sessionCookieInput)
-                                        usageManager.fetchUsage()
-                                        usageManager.errorMessage = "Cookie saved, fetching..."
+                                        cookieManager.saveSessionCookie(sessionCookieInput)
+                                        cookieManager.fetchUsage()
+                                        cookieManager.errorMessage = "Cookie saved, fetching..."
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
 
-                                if usageManager.hasFetchedData {
+                                if cookieManager.hasFetchedData {
                                     Button("Clear Cookie") {
                                         sessionCookieInput = ""
-                                        usageManager.clearSessionCookie()
+                                        cookieManager.clearSessionCookie()
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                                 }
+                            }
+
+                            // A slot without a cookie shows no row above, so show its feedback here.
+                            if !cookieManager.hasCookie, let error = cookieManager.errorMessage {
+                                Text(error)
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
                             }
                         }
                     }
@@ -2541,19 +2316,6 @@ struct UsageView: View {
                 .background(Color.secondary.opacity(0.1))
                 .cornerRadius(6)
             }
-
-            // Support Section
-            Button(action: {
-                NSWorkspace.shared.open(URL(string: "https://donate.stripe.com/3cIcN5b5H7Q8ay8bIDfIs02")!)
-            }) {
-                HStack(spacing: 4) {
-                    Text("☕")
-                    Text("Buy Dev a Coffee")
-                }
-            }
-            .buttonStyle(.borderless)
-            .font(.caption)
-            .foregroundColor(.orange)
 
             // Settings Section
             Button(showingSettings ? "Hide Settings" : "Settings") {
