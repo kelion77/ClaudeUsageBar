@@ -25,10 +25,16 @@ func resetSummary(_ grants: [(count: Int, expiresAt: Date?)], calendar: Calendar
     return days.count > 1 ? "\(total) · next expires \(day(earliest))" : "\(total) · expires \(day(earliest))"
 }
 
+/// A reset instant rounded to the nearest minute. The countdown, the weekday-hour and the hover
+/// text all use it, so they name the same minute (an API value of 04:59:59.9 is 5:00).
+func roundedToMinute(_ date: Date) -> Date {
+    Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 60).rounded() * 60)
+}
+
 /// Weekday and hour of a reset for the countdown label: "FRI 5AM", or "FRI 5:30AM" when the
 /// minute is not zero. Rounded to the nearest minute, so an API value of 04:59:59.9 reads as 5AM.
 func resetMoment(_ date: Date, calendar: Calendar = .current) -> String {
-    let rounded = Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 60).rounded() * 60)
+    let rounded = roundedToMinute(date)
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = calendar

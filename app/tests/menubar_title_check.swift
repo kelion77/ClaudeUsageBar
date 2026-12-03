@@ -45,6 +45,8 @@ struct MenuBarTitleCheck {
         precondition(resetMoment(fri5am.addingTimeInterval(-0.1), calendar: utc) == "FRI 5AM", "04:59:59.9 rounds to 5AM")
         precondition(resetMoment(fri5am.addingTimeInterval(9 * 3600), calendar: utc) == "FRI 2PM", "afternoon")
         precondition(resetMoment(fri5am.addingTimeInterval(19 * 3600), calendar: utc) == "SAT 12AM", "midnight")
+        precondition(roundedToMinute(fri5am.addingTimeInterval(-15)) == fri5am, "04:59:45 rounds up to 05:00")
+        precondition(roundedToMinute(fri5am.addingTimeInterval(20)) == fri5am, "05:00:20 rounds down to 05:00")
         // Cookies: a pasted trailing newline is removed; the claude.ai session never shares a cookie jar.
         precondition(cleanedCookie("sessionKey=abc; lastActiveOrg=x\n") == "sessionKey=abc; lastActiveOrg=x", "trailing newline")
         precondition(cleanedCookie("  sessionKey=abc \r\n") == "sessionKey=abc", "surrounding whitespace")
