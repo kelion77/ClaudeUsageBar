@@ -12,11 +12,19 @@ struct MenuBarTitleCheck {
         precondition(menuBarTitle([("Work", nil), ("Personal", 0)]) == " W — · P 0%", "expired first account")
         precondition(menuBarTitle([]) == " 0%", "no accounts")
         precondition(menuBarTitle([("Work", nil)]) == " —", "single expired account")
+        precondition(menuBarTitle([("Work", 47), ("Personal", 0)], activeLabel: "Work") == " ●W 47% · P 0%", "active account marked")
+        precondition(menuBarTitle([("Work", 47), ("Personal", 0)], activeLabel: "Personal") == " W 47% · ●P 0%", "active personal marked")
+        precondition(menuBarTitle([("Work", 47)], activeLabel: "Work") == " 47%", "single account unmarked")
+        let home = NSTemporaryDirectory() + "cub-org-\(getpid())"
+        try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+        try? #"{"projects":{},"oauthAccount":{"organizationUuid":"org-123"}}"#.write(toFile: home + "/.claude.json", atomically: true, encoding: .utf8)
+        precondition(claudeCodeOrganizationId(home: home) == "org-123", "reads the login organization")
+        precondition(claudeCodeOrganizationId(home: home + "/missing") == nil, "missing file gives nil")
 
-        precondition(mostConstrainedPercent(session: 42, weekly: 79) == 79, "weekly higher than session")
-        precondition(mostConstrainedPercent(session: 90, weekly: 79) == 90, "session higher than weekly")
-        precondition(mostConstrainedPercent(session: nil, weekly: 0) == 0, "no session, weekly only")
-        precondition(mostConstrainedPercent(session: nil, weekly: 55) == 55, "no session follows weekly")
+        precondition(accountMenuBarPercent(session: 42, weekly: 79) == 42, "session shown even when weekly is higher")
+        precondition(accountMenuBarPercent(session: 90, weekly: 79) == 90, "session shown when higher")
+        precondition(accountMenuBarPercent(session: nil, weekly: 0) == 0, "no session, weekly only")
+        precondition(accountMenuBarPercent(session: nil, weekly: 55) == 55, "no session follows weekly")
 
         // resetSummary: fixed UTC calendar so the dates do not depend on the machine's time zone.
         var utc = Calendar(identifier: .gregorian)

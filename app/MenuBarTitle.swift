@@ -1,10 +1,9 @@
 import Foundation
 
-/// The percent shown for an account: the most constrained limit, i.e. the highest percent
-/// used. `session` is nil when the plan has no 5-hour limit, so only the weekly one counts.
-func mostConstrainedPercent(session: Int?, weekly: Int) -> Int {
-    guard let session = session else { return weekly }
-    return max(session, weekly)
+/// The percent shown for an account: its 5-hour session when the plan has one, else its weekly
+/// limit. `session` is nil when the plan has no 5-hour limit (e.g. Personal on Ultra).
+func accountMenuBarPercent(session: Int?, weekly: Int) -> Int {
+    session ?? weekly
 }
 
 /// One-line summary of an account's banked limit resets for the popover: the total count and
@@ -31,7 +30,7 @@ func resetSummary(_ grants: [(count: Int, expiresAt: Date?)], calendar: Calendar
 /// - No entries: " 0%"
 /// - One entry: " 20%"
 /// - Two or more entries: " W 20% · P 45%" (first character of each label, uppercased)
-func menuBarTitle(_ entries: [(label: String, percent: Int?)]) -> String {
+func menuBarTitle(_ entries: [(label: String, percent: Int?)], activeLabel: String? = nil) -> String {
     switch entries.count {
     case 0:
         return " 0%"
@@ -40,10 +39,23 @@ func menuBarTitle(_ entries: [(label: String, percent: Int?)]) -> String {
         return " \(percent)%"
     default:
         let segments = entries.map { entry -> String in
-            let initial = entry.label.first.map { String($0).uppercased() } ?? "?"
+            // "●" marks the account Claude Code is logged in to.
+            let mark = entry.label == activeLabel ? "●" : ""
+            let initial = mark + (entry.label.first.map { String($0).uppercased() } ?? "?")
             guard let percent = entry.percent else { return "\(initial) —" }
             return "\(initial) \(percent)%"
         }
         return " " + segments.joined(separator: " · ")
     }
+}
+
+/// The organization Claude Code is logged in to: `oauthAccount.organizationUuid` in
+/// `<home>/.claude.json`. Read-only; nil when the file or the key cannot be read.
+func claudeCodeOrganizationId(home: String = NSHomeDirectory()) -> String? {
+    let url = URL(fileURLWithPath: home).appendingPathComponent(".claude.json")
+    guard let data = try? Data(contentsOf: url),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let account = json["oauthAccount"] as? [String: Any],
+          let org = account["organizationUuid"] as? String, !org.isEmpty else { return nil }
+    return org
 }

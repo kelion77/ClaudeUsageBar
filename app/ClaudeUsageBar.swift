@@ -204,12 +204,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Initial guess; SwiftUI's intrinsic size (capped at 600) will drive the actual size.
         popover.contentSize = NSSize(width: 360, height: 320)
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: UsageView(
+        var rootView = UsageView(
             primary: usageManagers[0],
             secondary: usageManagers[1],
             statusManager: statusManager,
             updateManager: updateManager
-        ))
+        )
+        // Size the popover through contentSize, which keeps it anchored to the status item.
+        // Letting the hosting view resize the window grows it upward past the menu bar.
+        rootView.onHeightChange = { [weak self] height in
+            DispatchQueue.main.async {
+                guard let popover = self?.popover,
+                      abs(popover.contentSize.height - height) > 0.5 else { return }
+                popover.contentSize = NSSize(width: 360, height: height)
+            }
+        }
+        let hostingController = NSHostingController(rootView: rootView)
+        if #available(macOS 13.0, *) {
+            hostingController.sizingOptions = []
+        }
+        popover.contentViewController = hostingController
 
         // Appearance preference: "system" (default) tracks the macOS light/dark
         // setting; "dark"/"light" force one (dark was hard-forced in v1.3.2 and
@@ -439,8 +453,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             (label: $0.label, percent: $0.authExpired ? nil : Optional($0.menuBarPercent))
         }
         let highest = entries.compactMap { $0.percent }.max() ?? 0
-        updateStatusIcon(percentage: highest, title: menuBarTitle(entries))
+        updateStatusIcon(percentage: highest, title: menuBarTitle(entries, activeLabel: activeClaudeCodeLabel()))
         writeUsageSnapshot()
+    }
+
+    /// Label of the account Claude Code is logged in to (its org matches the login's), or nil.
+    func activeClaudeCodeLabel() -> String? {
+        guard let org = claudeCodeOrganizationId() else { return nil }
+        return usageManagers.first { $0.hasCookie && $0.orgId == org }?.label
     }
 
     /// Rewrites ~/Library/Application Support/ClaudeUsageBar/usage-snapshot.json for KEL Pulse
@@ -634,9 +654,9 @@ class UsageManager: ObservableObject {
         Int((Double(weeklyUsage) / Double(weeklyLimit)) * 100)
     }
 
-    // Percent shown in the menu bar: the most constrained limit (the highest percent used).
+    // Percent shown in the menu bar: the 5-hour session when the plan has one, else the weekly limit.
     var menuBarPercent: Int {
-        mostConstrainedPercent(session: sessionPercentUsed, weekly: weeklyPercentUsed)
+        accountMenuBarPercent(session: sessionPercentUsed, weekly: weeklyPercentUsed)
     }
 
     init(slot: Int = 0, statusItem: NSStatusItem?, delegate: AppDelegate? = nil) {
@@ -1259,9 +1279,8 @@ class UsageManager: ObservableObject {
         // Name the account only when a second one is configured.
         let secondConfigured = delegate?.usageManagers.contains { $0.slot == 1 && $0.hasCookie } ?? false
         let prefix = secondConfigured ? "\(label): " : ""
-        // Name the window that produced the menu bar percent (session when it is at least the weekly one).
-        let sessionLeads = sessionPercentUsed.map { $0 >= weeklyPercentUsed } ?? false
-        notification.informativeText = "\(prefix)You've reached \(percentage)% of your \(sessionLeads ? "5-hour session" : "weekly") limit"
+        // Name the window that produced the menu bar percent.
+        notification.informativeText = "\(prefix)You've reached \(percentage)% of your \(hasSession ? "5-hour session" : "weekly") limit"
         notification.soundName = NSUserNotificationDefaultSoundName
 
         NSUserNotificationCenter.default.deliver(notification)
@@ -1931,9 +1950,16 @@ struct UsageView: View {
     private let minuteTicker = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     private let maxPopupHeight: CGFloat = 600
+    // Called with the popover height the content needs (clamped to 100...600).
+    var onHeightChange: ((CGFloat) -> Void)? = nil
 
     // Slot 0 owns the Session/Weekly bars and the global settings.
     private var usageManager: UsageManager { primary }
+    // Account Claude Code is logged in to, matched by organization; nil when unknown.
+    private var activeClaudeCodeLabel: String? {
+        guard let org = claudeCodeOrganizationId() else { return nil }
+        return [primary, secondary].first { $0.hasCookie && $0.orgId == org }?.label
+    }
     // The account the cookie section currently acts on.
     private var cookieManager: UsageManager { cookieSlot == "1" ? secondary : primary }
 
@@ -1968,6 +1994,7 @@ struct UsageView: View {
             .onPreferenceChange(ContentHeightKey.self) { value in
                 guard value > 0 else { return }
                 measuredHeight = value
+                onHeightChange?(min(max(value, 100), maxPopupHeight))
             }
             .onReceive(minuteTicker) { now = $0 }
             .onAppear {
@@ -1997,9 +2024,16 @@ struct UsageView: View {
 
     var content: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Claude Usage")
-                .font(.headline)
-                .padding(.bottom, 4)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Claude Usage")
+                    .font(.headline)
+                if let active = activeClaudeCodeLabel {
+                    Text("Claude Code: ● \(active)")
+                        .font(.caption)
+                        .foregroundColor(Color.secondaryText)
+                }
+            }
+            .padding(.bottom, 4)
 
             // Free-form message banner (author-controlled). Takes priority over
             // the version-update banner when both are present.
