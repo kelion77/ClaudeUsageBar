@@ -2595,8 +2595,10 @@ struct UsageView: View {
 
     /// Reset label, as time left or as a date per Settings > Reset times.
     /// `includeDate: false` (5-hour session) shows just the clock time in date mode.
+    /// Time left also names the weekday and hour: "Resets in 4d 5h (FRI 5AM)".
     func resetText(_ date: Date, includeDate: Bool = true) -> String {
-        resetTimeStyle == "date" ? "Resets \(formatResetTime(date, includeDate: includeDate))" : "Resets \(timeLeft(date))"
+        if resetTimeStyle == "date" { return "Resets \(formatResetTime(date, includeDate: includeDate))" }
+        return date <= now ? "Resets now" : "Resets \(timeLeft(date)) (\(resetMoment(date)))"
     }
 
     /// The other format, on hover.

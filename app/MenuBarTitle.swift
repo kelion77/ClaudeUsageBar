@@ -25,6 +25,18 @@ func resetSummary(_ grants: [(count: Int, expiresAt: Date?)], calendar: Calendar
     return days.count > 1 ? "\(total) · next expires \(day(earliest))" : "\(total) · expires \(day(earliest))"
 }
 
+/// Weekday and hour of a reset for the countdown label: "FRI 5AM", or "FRI 5:30AM" when the
+/// minute is not zero. Rounded to the nearest minute, so an API value of 04:59:59.9 reads as 5AM.
+func resetMoment(_ date: Date, calendar: Calendar = .current) -> String {
+    let rounded = Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 60).rounded() * 60)
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = calendar
+    formatter.timeZone = calendar.timeZone
+    formatter.dateFormat = calendar.component(.minute, from: rounded) == 0 ? "EEE ha" : "EEE h:mma"
+    return formatter.string(from: rounded).uppercased()
+}
+
 /// Builds the menu bar title text from one entry per configured account.
 /// `percent == nil` means the account's cookie expired and is shown as an em dash.
 /// - No entries: " 0%"
