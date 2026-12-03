@@ -4,16 +4,6 @@ import WebKit
 import Carbon
 import ServiceManagement
 
-/// Session for claude.ai API calls. It keeps no cookie jar: each request sends only the Cookie header of its own
-/// account. A shared jar stored one account's session cookie from a response and sent it with the other account's
-/// requests, so claude.ai answered for the wrong login (HTTP 404 on the other org).
-let claudeAPISession: URLSession = {
-    let config = URLSessionConfiguration.ephemeral
-    config.httpCookieStorage = nil
-    config.httpShouldSetCookies = false
-    config.httpCookieAcceptPolicy = .never
-    return URLSession(configuration: config)
-}()
 
 // Secondary text: system gray in dark; darker in light, where the vibrant
 // ~50% gray over the white popover backing reads as washed out.
@@ -749,7 +739,7 @@ class UsageManager: ObservableObject {
     func loadSessionCookie() {
         if let savedCookie = UserDefaults.standard.string(forKey: cookieKey) {
             // A pasted cookie can end with a newline; CFNetwork then drops the Cookie header (HTTP 403).
-            sessionCookie = savedCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+            sessionCookie = cleanedCookie(savedCookie)
         }
     }
 
@@ -825,7 +815,7 @@ class UsageManager: ObservableObject {
     }
 
     func saveSessionCookie(_ cookie: String) {
-        let cookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cookie = cleanedCookie(cookie)
         NSLog("ClaudeUsage: Saving cookie, length: \(cookie.count)")
         sessionCookie = cookie
         UserDefaults.standard.set(cookie, forKey: cookieKey)

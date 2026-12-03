@@ -38,6 +38,13 @@ struct MenuBarTitleCheck {
                      "several dates give the earliest")
         precondition(resetSummary([(1, noon(5, 12)), (0, noon(2, 12))], calendar: utc) == "1 · expires 5 Dec 2026", "zero-count grant ignored")
         precondition(resetSummary([(2, nil)], calendar: utc) == "2", "no expiry date")
+        // Cookies: a pasted trailing newline is removed; the claude.ai session never shares a cookie jar.
+        precondition(cleanedCookie("sessionKey=abc; lastActiveOrg=x\n") == "sessionKey=abc; lastActiveOrg=x", "trailing newline")
+        precondition(cleanedCookie("  sessionKey=abc \r\n") == "sessionKey=abc", "surrounding whitespace")
+        let config = claudeAPISession.configuration
+        precondition(config.httpCookieStorage == nil, "no cookie jar")
+        precondition(config.httpShouldSetCookies == false, "stored cookies are never added")
+        precondition(config.httpCookieAcceptPolicy == .never, "response cookies are never kept")
         print("menubar_title_check: OK")
     }
 }

@@ -59,3 +59,20 @@ func claudeCodeOrganizationId(home: String = NSHomeDirectory()) -> String? {
           let org = account["organizationUuid"] as? String, !org.isEmpty else { return nil }
     return org
 }
+
+/// Session for claude.ai API calls. It keeps no cookie jar: each request sends only the Cookie header of its own
+/// account. A shared jar stored one account's session cookie from a response and sent it with the other account's
+/// requests, so claude.ai answered for the wrong login (HTTP 404 on the other org).
+let claudeAPISession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.httpCookieStorage = nil
+    config.httpShouldSetCookies = false
+    config.httpCookieAcceptPolicy = .never
+    return URLSession(configuration: config)
+}()
+
+/// A pasted cookie without surrounding whitespace or newlines. A trailing newline makes CFNetwork drop the whole
+/// Cookie header, which claude.ai answers with HTTP 403 ("cookie expired").
+func cleanedCookie(_ raw: String) -> String {
+    raw.trimmingCharacters(in: .whitespacesAndNewlines)
+}
