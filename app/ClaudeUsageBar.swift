@@ -4,6 +4,17 @@ import WebKit
 import Carbon
 import ServiceManagement
 
+/// Session for claude.ai API calls. It keeps no cookie jar: each request sends only the Cookie header of its own
+/// account. A shared jar stored one account's session cookie from a response and sent it with the other account's
+/// requests, so claude.ai answered for the wrong login (HTTP 404 on the other org).
+let claudeAPISession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.httpCookieStorage = nil
+    config.httpShouldSetCookies = false
+    config.httpCookieAcceptPolicy = .never
+    return URLSession(configuration: config)
+}()
+
 // Secondary text: system gray in dark; darker in light, where the vibrant
 // ~50% gray over the white popover backing reads as washed out.
 extension Color {
@@ -737,7 +748,8 @@ class UsageManager: ObservableObject {
 
     func loadSessionCookie() {
         if let savedCookie = UserDefaults.standard.string(forKey: cookieKey) {
-            sessionCookie = savedCookie
+            // A pasted cookie can end with a newline; CFNetwork then drops the Cookie header (HTTP 403).
+            sessionCookie = savedCookie.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
@@ -813,6 +825,7 @@ class UsageManager: ObservableObject {
     }
 
     func saveSessionCookie(_ cookie: String) {
+        let cookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         NSLog("ClaudeUsage: Saving cookie, length: \(cookie.count)")
         sessionCookie = cookie
         UserDefaults.standard.set(cookie, forKey: cookieKey)
@@ -884,7 +897,7 @@ class UsageManager: ObservableObject {
 
         NSLog("📡 Fetching bootstrap to get org ID...")
 
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        claudeAPISession.dataTask(with: request) { data, response, error in
             guard let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let account = json["account"] as? [String: Any],
@@ -942,7 +955,7 @@ class UsageManager: ObservableObject {
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         request.setValue("claude.ai", forHTTPHeaderField: "authority")
 
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+        claudeAPISession.dataTask(with: request) { [weak self] data, response, _ in
             DispatchQueue.main.async {
                 guard let self = self,
                       let http = response as? HTTPURLResponse, http.statusCode == 200,
@@ -993,7 +1006,7 @@ class UsageManager: ObservableObject {
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         request.setValue("claude.ai", forHTTPHeaderField: "authority")
 
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+        claudeAPISession.dataTask(with: request) { [weak self] data, response, _ in
             DispatchQueue.main.async {
                 guard let self = self,
                       let http = response as? HTTPURLResponse, http.statusCode == 200,
@@ -1030,7 +1043,7 @@ class UsageManager: ObservableObject {
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         request.setValue("claude.ai", forHTTPHeaderField: "authority")
 
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+        claudeAPISession.dataTask(with: request) { [weak self] data, response, _ in
             DispatchQueue.main.async {
                 guard let self = self,
                       let http = response as? HTTPURLResponse, http.statusCode == 200,
@@ -1079,7 +1092,7 @@ class UsageManager: ObservableObject {
 
         NSLog("🔍 Fetching from: \(urlString)")
 
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        claudeAPISession.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 self?.isLoading = false
 
