@@ -254,6 +254,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.statusManager.fetch()
         }
 
+        // The active-account mark follows the Claude Code login: re-read its org when ~/.claude.json changes.
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+            self.refreshActiveAccountIfChanged()
+        }
+
         // App updates are infrequent (new release at most weekly) — poll every 3 hours.
         Timer.scheduledTimer(withTimeInterval: 3 * 3600, repeats: true) { _ in
             self.updateManager.fetch()
@@ -455,6 +460,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let highest = entries.compactMap { $0.percent }.max() ?? 0
         updateStatusIcon(percentage: highest, title: menuBarTitle(entries, activeLabel: activeClaudeCodeLabel()))
         writeUsageSnapshot()
+    }
+
+    private var lastConfigModified: Date?
+    private var lastActiveOrg: String?
+
+    /// Redraws the menu bar when the Claude Code login's organisation changed (e.g. after /login or a switch).
+    /// Parses ~/.claude.json only after its modification date changed; no network call.
+    func refreshActiveAccountIfChanged() {
+        let path = NSHomeDirectory() + "/.claude.json"
+        let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        guard modified != lastConfigModified else { return }
+        lastConfigModified = modified
+        let org = claudeCodeOrganizationId()
+        guard org != lastActiveOrg else { return }
+        lastActiveOrg = org
+        refreshStatusItem()
     }
 
     /// Label of the account Claude Code is logged in to (its org matches the login's), or nil.
