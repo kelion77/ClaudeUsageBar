@@ -40,11 +40,11 @@ struct MenuBarTitleCheck {
         precondition(resetSummary([(2, nil)], calendar: utc) == "2", "no expiry date")
         // resetMoment: weekday and hour, rounded to the minute. 2026-12-04 is a Friday.
         let fri5am = utc.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 5))!
-        precondition(resetMoment(fri5am, calendar: utc) == "FRI 5AM", "on the hour: \(resetMoment(fri5am, calendar: utc))")
-        precondition(resetMoment(fri5am.addingTimeInterval(30 * 60), calendar: utc) == "FRI 5:30AM", "with minutes")
-        precondition(resetMoment(fri5am.addingTimeInterval(-0.1), calendar: utc) == "FRI 5AM", "04:59:59.9 rounds to 5AM")
-        precondition(resetMoment(fri5am.addingTimeInterval(9 * 3600), calendar: utc) == "FRI 2PM", "afternoon")
-        precondition(resetMoment(fri5am.addingTimeInterval(19 * 3600), calendar: utc) == "SAT 12AM", "midnight")
+        precondition(resetMoment(fri5am, calendar: utc) == "Fri 5AM", "on the hour: \(resetMoment(fri5am, calendar: utc))")
+        precondition(resetMoment(fri5am.addingTimeInterval(30 * 60), calendar: utc) == "Fri 5:30AM", "with minutes")
+        precondition(resetMoment(fri5am.addingTimeInterval(-0.1), calendar: utc) == "Fri 5AM", "04:59:59.9 rounds to 5AM")
+        precondition(resetMoment(fri5am.addingTimeInterval(9 * 3600), calendar: utc) == "Fri 2PM", "afternoon")
+        precondition(resetMoment(fri5am.addingTimeInterval(19 * 3600), calendar: utc) == "Sat 12AM", "midnight")
         precondition(roundedToMinute(fri5am.addingTimeInterval(-15)) == fri5am, "04:59:45 rounds up to 05:00")
         precondition(roundedToMinute(fri5am.addingTimeInterval(20)) == fri5am, "05:00:20 rounds down to 05:00")
         // Cookies: a pasted trailing newline is removed; the claude.ai session never shares a cookie jar.

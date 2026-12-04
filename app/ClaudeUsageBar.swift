@@ -260,6 +260,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.refreshActiveAccountIfChanged()
         }
 
+        // Adopt Claude Code's latest OAuth pair for the account it is logged in to, so a Claude Code refresh is
+        // saved within 30 s and before a later account switch. No network call unless the access token changed.
+        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+            self.usageManagers.forEach { $0.syncClaudeCodeLoginIfActive() }
+        }
+
         // App updates are infrequent (new release at most weekly) — poll every 3 hours.
         Timer.scheduledTimer(withTimeInterval: 3 * 3600, repeats: true) { _ in
             self.updateManager.fetch()
@@ -452,9 +458,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Recomputes the menu bar icon colour and title from every configured account.
-    /// Only managers with a pasted cookie take part; an expired account has no percent.
+    /// Only configured managers (a pasted cookie or a Claude Code OAuth pair) take part; an expired account has no percent.
     func refreshStatusItem() {
-        let configured = usageManagers.filter { $0.hasCookie }
+        let configured = usageManagers.filter { $0.isConfigured }
         let entries = configured.map {
             (label: $0.label, percent: $0.authExpired ? nil : Optional($0.menuBarPercent))
         }
@@ -482,14 +488,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Label of the account Claude Code is logged in to (its org matches the login's), or nil.
     func activeClaudeCodeLabel() -> String? {
         guard let org = claudeCodeOrganizationId() else { return nil }
-        return usageManagers.first { $0.hasCookie && $0.orgId == org }?.label
+        return usageManagers.first { $0.isConfigured && $0.orgId == org }?.label
     }
 
     /// Rewrites ~/Library/Application Support/ClaudeUsageBar/usage-snapshot.json for KEL Pulse
     /// (contract in UsageSnapshot.swift). Directory 0700, temp file 0600, then an atomic rename.
     /// Never contains a cookie or header value; a failure is only logged.
     func writeUsageSnapshot() {
-        let inputs = usageManagers.filter { $0.hasCookie }.map { $0.snapshotInput() }
+        let inputs = usageManagers.filter { $0.isConfigured }.map { $0.snapshotInput() }
         do {
             let data = try usageSnapshotJSON(inputs, writtenAt: Date())
             let fm = FileManager.default
@@ -662,11 +668,30 @@ class UsageManager: ObservableObject {
     private var labelKey: String { "account_label_\(slot)" }
     private var defaultLabel: String { slot == 0 ? "Work" : "Personal" }
 
-    // Org id used for the last fetch (from lastActiveOrg or bootstrap); read by the snapshot.
-    private(set) var orgId: String?
+    // Org id of the account this slot belongs to (from lastActiveOrg or bootstrap, kept in UserDefaults so the
+    // slot's org is known without a working cookie); read by the snapshot and the Claude Code match.
+    private(set) var orgId: String? {
+        didSet {
+            if let org = orgId, org != oldValue { UserDefaults.standard.set(org, forKey: orgKey) }
+        }
+    }
+    private var orgKey: String { "account_org_\(slot)" }
+
+    // Slot 1 (Personal) reads usage through a Claude Code OAuth pair kept in the app's own Keychain item.
+    // Slot 0 (Work) stays cookie-only.
+    var usesClaudeCodeLogin: Bool { slot == 1 }
+    private var oauthAccount: OAuthAccount?
+    // Whether the app's own Keychain item holds a pair. Read off the main thread, so it is a cached value.
+    @Published private(set) var hasOAuthPair: Bool = false
+    // Set while the OAuth sign-in needs Kel to log Claude Code in to this account again; the text names that step.
+    @Published private(set) var oauthProblem: String?
+    var oauthLost: Bool { oauthProblem != nil }
 
     var storedCookie: String { sessionCookie }
     var hasCookie: Bool { !sessionCookie.isEmpty }
+    var isConfigured: Bool { hasCookie || hasOAuthPair }
+    // Shown in place of the bars when the account cannot be read.
+    var expiredMessage: String { oauthProblem ?? "\(label): cookie expired — paste a new one" }
 
     // Percent used of each limit. Plans without a 5-hour limit have no session percent.
     private var sessionPercentUsed: Int? {
@@ -686,9 +711,20 @@ class UsageManager: ObservableObject {
         self.statusItem = statusItem
         self.delegate = delegate
         loadSessionCookie()
+        orgId = UserDefaults.standard.string(forKey: orgKey)
+            ?? (usesClaudeCodeLogin ? Self.cookieOrganizationId(sessionCookie) : nil)
+        if let org = orgId { UserDefaults.standard.set(org, forKey: orgKey) }  // didSet does not run in init
         loadLabel()
         loadSettings()
         checkAccessibilityStatus()
+        if usesClaudeCodeLogin {
+            let account = OAuthAccount.system(liveOrg: { claudeCodeOrganizationId() })
+            oauthAccount = account
+            account.hasOwnPair { [weak self] has in
+                self?.hasOAuthPair = has
+                self?.delegate?.refreshStatusItem()
+            }
+        }
         settingsObserver = NotificationCenter.default.addObserver(
             forName: UsageManager.settingsChangedNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -823,6 +859,8 @@ class UsageManager: ObservableObject {
         NSLog("ClaudeUsage: Cookie saved successfully")
     }
 
+    // Clears the cookie and the data only: `account_org_<slot>` and the OAuth Keychain item stay, so the slot keeps
+    // reading through Claude Code.
     func clearSessionCookie() {
         NSLog("ClaudeUsage: Clearing cookie")
         sessionCookie = ""
@@ -901,7 +939,131 @@ class UsageManager: ObservableObject {
         }.resume()
     }
 
+    /// `lastActiveOrg` of a pasted cookie string, nil when it has none.
+    private static func cookieOrganizationId(_ cookie: String) -> String? {
+        for part in cookie.components(separatedBy: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("lastActiveOrg=") {
+                let org = String(trimmed.dropFirst("lastActiveOrg=".count))
+                return org.isEmpty ? nil : org
+            }
+        }
+        return nil
+    }
+
     func fetchUsage() {
+        if usesClaudeCodeLogin, oauthAccount != nil {
+            fetchUsageViaOAuth(forceRefresh: false, retried: false)
+        } else {
+            fetchUsageViaCookie()
+        }
+    }
+
+    /// Adopts Claude Code's latest pair while it is logged in to this slot's account (the adoption timer).
+    /// Never refreshes; no network call unless the live access token changed.
+    func syncClaudeCodeLoginIfActive() {
+        guard let account = oauthAccount, let org = orgId, claudeCodeOrganizationId() == org else { return }
+        account.sync(slotOrg: org) { [weak self] result in
+            if case .ready = result.outcome { self?.hasOAuthPair = true }
+        }
+    }
+
+    // MARK: Claude Code OAuth (slot 1)
+
+    private var oauthLostMessage: String {
+        "\(label): Claude Code sign-in lost — log Claude Code in to \(label) once"
+    }
+
+    /// Reads usage with the OAuth pair: adopt or refresh as `oauthAction` decides (a refreshed pair is saved
+    /// before it is used), then one GET on /api/oauth/usage. Without a pair the cookie flow runs.
+    private func fetchUsageViaOAuth(forceRefresh: Bool, retried: Bool) {
+        guard let account = oauthAccount else { fetchUsageViaCookie(); return }
+        isLoading = true
+        account.sync(slotOrg: orgId, forceRefresh: forceRefresh) { [weak self] result in
+            guard let self = self else { return }
+            // The org of the own pair, read once when the slot's org was unknown; kept (didSet) for the next syncs.
+            if let learned = result.learnedOrg { self.orgId = learned }
+            switch result.outcome {
+            case .noPair:
+                self.hasOAuthPair = false
+                self.isLoading = false
+                self.fetchUsageViaCookie()
+            case .failed(let error):
+                self.isLoading = false
+                self.handleOAuthFailure(error)
+            case .ready(let pair, let source):
+                self.hasOAuthPair = true
+                self.requestOAuthUsage(pair, source: source, retried: retried)
+            }
+        }
+    }
+
+    private func handleOAuthFailure(_ error: OAuthSyncError) {
+        switch error {
+        case .lost, .storeFailed:
+            let message = error == .lost
+                ? oauthLostMessage
+                : "\(label): could not save the Claude Code sign-in — log Claude Code in to \(label) once"
+            oauthProblem = message
+            if hasCookie {
+                // The cookie may still work; when it fails too, the message above stays (it names the fix).
+                fetchUsageViaCookie()
+                return
+            }
+            authExpired = true
+            errorMessage = message
+        case .transport:
+            errorMessage = "Network error"
+        case .http(let code):
+            errorMessage = "HTTP \(code)"
+        }
+        updateStatusBar()
+    }
+
+    private func requestOAuthUsage(_ pair: OAuthPair, source: OAuthSource, retried: Bool) {
+        let request = oauthUsageRequest(accessToken: pair.accessToken)
+        claudeAPISession.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isLoading = false
+                guard error == nil, let http = response as? HTTPURLResponse else {
+                    self.errorMessage = "Network error"
+                    self.updateStatusBar()
+                    return
+                }
+                NSLog("📡 OAuth usage status: \(http.statusCode)")
+                switch http.statusCode {
+                case 200:
+                    guard let data = data,
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        self.errorMessage = "Invalid JSON"
+                        self.updateStatusBar()
+                        return
+                    }
+                    self.authExpired = false
+                    self.oauthProblem = nil
+                    self.parseUsageData(data)
+                    self.applyLimitResets(json)
+                    self.updateStatusBar()
+                case 401:
+                    if source.claudeCodeHoldsGrant {
+                        // Claude Code owns this grant: wait for it to refresh, never refresh from here.
+                        self.errorMessage = "\(self.label): waiting for Claude Code to refresh"
+                        self.updateStatusBar()
+                    } else if !retried {
+                        self.fetchUsageViaOAuth(forceRefresh: true, retried: true)
+                    } else {
+                        self.handleOAuthFailure(.lost)
+                    }
+                default:
+                    self.errorMessage = "HTTP \(http.statusCode)"
+                    self.updateStatusBar()
+                }
+            }
+        }.resume()
+    }
+
+    private func fetchUsageViaCookie() {
         guard !sessionCookie.isEmpty else {
             DispatchQueue.main.async {
                 self.errorMessage = "Session cookie not set"
@@ -951,13 +1113,18 @@ class UsageManager: ObservableObject {
                       let http = response as? HTTPURLResponse, http.statusCode == 200,
                       let data = data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-                let grants = Self.parseLimitResets(json["cedar_ember"])
-                self.limitResetGrants = grants
-                self.limitResetsLeft = grants.reduce(0) { $0 + $1.count }
-                NSLog("🔄 Limit resets available: \(self.limitResetsLeft)")
-                self.delegate?.writeUsageSnapshot()
+                self.applyLimitResets(json)
             }
         }.resume()
+    }
+
+    /// Takes the `cedar_ember` object of a usage response (claude.ai or /api/oauth/usage). Main thread.
+    func applyLimitResets(_ json: [String: Any]) {
+        let grants = Self.parseLimitResets(json["cedar_ember"])
+        limitResetGrants = grants
+        limitResetsLeft = grants.reduce(0) { $0 + $1.count }
+        NSLog("🔄 Limit resets available: \(limitResetsLeft)")
+        delegate?.writeUsageSnapshot()
     }
 
     /// Grants with resets still usable (not paused, inside their window).
@@ -1110,7 +1277,7 @@ class UsageManager: ObservableObject {
                     self?.parseUsageData(data)
                 } else if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
                     self?.authExpired = true
-                    self?.errorMessage = "\(self?.label ?? "Account"): cookie expired — paste a new one"
+                    self?.errorMessage = self?.expiredMessage ?? "Account: cookie expired — paste a new one"
                 } else {
                     self?.errorMessage = "HTTP \(httpResponse.statusCode)"
                 }
@@ -1301,7 +1468,7 @@ class UsageManager: ObservableObject {
         let notification = NSUserNotification()
         notification.title = "Claude Usage Alert"
         // Name the account only when a second one is configured.
-        let secondConfigured = delegate?.usageManagers.contains { $0.slot == 1 && $0.hasCookie } ?? false
+        let secondConfigured = delegate?.usageManagers.contains { $0.slot == 1 && $0.isConfigured } ?? false
         let prefix = secondConfigured ? "\(label): " : ""
         // Name the window that produced the menu bar percent.
         notification.informativeText = "\(prefix)You've reached \(percentage)% of your \(hasSession ? "5-hour session" : "weekly") limit"
@@ -1982,7 +2149,7 @@ struct UsageView: View {
     // Account Claude Code is logged in to, matched by organization; nil when unknown.
     private var activeClaudeCodeLabel: String? {
         guard let org = claudeCodeOrganizationId() else { return nil }
-        return [primary, secondary].first { $0.hasCookie && $0.orgId == org }?.label
+        return [primary, secondary].first { $0.isConfigured && $0.orgId == org }?.label
     }
     // The account the cookie section currently acts on.
     private var cookieManager: UsageManager { cookieSlot == "1" ? secondary : primary }
@@ -2151,9 +2318,9 @@ struct UsageView: View {
                     .padding(.vertical, 8)
             }
 
-            // Session Usage: hidden at 0% and on plans without a 5-hour limit
+            // Session Usage: Work (slot 0) always shows its 5-hour bar, also at 0% and when the API omits it
             if usageManager.hasFetchedData {
-            if usageManager.hasSession && usageManager.sessionUsage >= 1 {
+            if usageManager.slot == 0 || usageManager.hasSession {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("Session (5 hour)")
@@ -2202,11 +2369,11 @@ struct UsageView: View {
 
             }
 
-            // Second account: weekly bar only. Hidden without a cookie; an expired cookie
-            // shows the expired text in place of the bar.
-            if secondary.hasCookie {
+            // Second account: weekly bar only. Hidden without a cookie or a Claude Code login; an expired
+            // account shows the expired text (cookie expired, or the Claude Code sign-in step) in place of the bar.
+            if secondary.isConfigured {
                 if secondary.authExpired {
-                    Text("\(secondary.label): cookie expired — paste a new one")
+                    Text(secondary.expiredMessage)
                         .font(.caption)
                         .foregroundColor(.orange)
                 } else if secondary.hasFetchedData {
@@ -2240,7 +2407,7 @@ struct UsageView: View {
 
             // Banked limit resets per account, right above "Last updated".
             let resetLines: [String] = [primary, secondary].compactMap { m in
-                guard m.hasCookie, m.limitResetsLeft > 0 else { return nil }
+                guard m.isConfigured, m.limitResetsLeft > 0 else { return nil }
                 let summary = resetSummary(m.limitResetGrants.map { (count: $0.count, expiresAt: $0.expiresAt) })
                 return "\(m.label)  \(summary)"
             }
@@ -2598,7 +2765,7 @@ struct UsageView: View {
 
     /// Reset label, as time left or as a date per Settings > Reset times.
     /// `includeDate: false` (5-hour session) shows just the clock time in date mode.
-    /// Time left also names the weekday and hour: "Resets in 4d 5h (FRI 5AM)".
+    /// Time left also names the weekday and hour: "Resets in 4d 5h (Fri 5AM)".
     func resetText(_ date: Date, includeDate: Bool = true) -> String {
         let date = roundedToMinute(date)
         if resetTimeStyle == "date" { return "Resets \(formatResetTime(date, includeDate: includeDate))" }

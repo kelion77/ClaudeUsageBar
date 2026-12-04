@@ -31,7 +31,7 @@ func roundedToMinute(_ date: Date) -> Date {
     Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 60).rounded() * 60)
 }
 
-/// Weekday and hour of a reset for the countdown label: "FRI 5AM", or "FRI 5:30AM" when the
+/// Weekday and hour of a reset for the countdown label: "Fri 5AM", or "Fri 5:30AM" when the
 /// minute is not zero. Rounded to the nearest minute, so an API value of 04:59:59.9 reads as 5AM.
 func resetMoment(_ date: Date, calendar: Calendar = .current) -> String {
     let rounded = roundedToMinute(date)
@@ -40,7 +40,7 @@ func resetMoment(_ date: Date, calendar: Calendar = .current) -> String {
     formatter.calendar = calendar
     formatter.timeZone = calendar.timeZone
     formatter.dateFormat = calendar.component(.minute, from: rounded) == 0 ? "EEE ha" : "EEE h:mma"
-    return formatter.string(from: rounded).uppercased()
+    return formatter.string(from: rounded)
 }
 
 /// Builds the menu bar title text from one entry per configured account.
