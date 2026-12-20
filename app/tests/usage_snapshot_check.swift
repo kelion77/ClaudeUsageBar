@@ -60,6 +60,13 @@ struct UsageSnapshotCheck {
         for secret in ["sessionKey", "lastActiveOrg=", "anthropic-device-id"] {
             precondition(!text.contains(secret), "snapshot must not contain \(secret)")
         }
+        // parseAPIDate accepts the server's no-fraction form (the reset times were dropped when only fractions parsed).
+        let epoch = 1_797_811_200.0 // 2026-12-21T00:00:00Z
+        precondition(parseAPIDate("2026-12-21T00:00:00+00:00")?.timeIntervalSince1970 == epoch, "no fraction, +00:00")
+        precondition(parseAPIDate("2026-12-21T00:00:00Z")?.timeIntervalSince1970 == epoch, "no fraction, Z")
+        precondition(parseAPIDate("2026-12-21T00:00:00.500000+00:00")?.timeIntervalSince1970 == epoch + 0.5, "fraction")
+        precondition(parseAPIDate("2026-12-21T10:00:00+10:00")?.timeIntervalSince1970 == epoch, "offset")
+        precondition(parseAPIDate("") == nil && parseAPIDate("not a date") == nil, "garbage")
         print("usage_snapshot_check: OK")
     }
 }

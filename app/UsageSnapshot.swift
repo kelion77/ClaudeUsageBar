@@ -73,3 +73,13 @@ func usageSnapshotJSON(_ accounts: [SnapshotAccountInput], writtenAt: Date) thro
     let root: [String: Any] = ["version": 1, "written_at": date(writtenAt), "accounts": entries]
     return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes])
 }
+
+/// Parses an API timestamp. The server sends `2026-12-21T00:00:00+00:00` (no fraction) for on-the-hour
+/// resets and may send fractional seconds elsewhere, so both forms are accepted.
+func parseAPIDate(_ string: String) -> Date? {
+    let withFraction = ISO8601DateFormatter()
+    withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let plain = ISO8601DateFormatter()
+    plain.formatOptions = [.withInternetDateTime]
+    return withFraction.date(from: string) ?? plain.date(from: string)
+}
