@@ -867,6 +867,17 @@ class UsageManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: cookieKey)
         UserDefaults.standard.synchronize()
 
+        // The usage of a slot with an OAuth pair does not depend on the cookie; only these values do.
+        extraSpentMinor = 0
+        extraLimitMinor = 0
+        extraResetsAt = nil
+        freeCreditsMinor = 0
+        hasCreditUsage = false
+        if hasOAuthPair {
+            fetchUsage()
+            return
+        }
+
         // Reset all data
         sessionUsage = 0
         weeklyUsage = 0
@@ -876,16 +887,11 @@ class UsageManager: ObservableObject {
         weeklyResetsAt = nil
         weeklySonnetResetsAt = nil
         weeklyFableResetsAt = nil
-        extraSpentMinor = 0
-        extraLimitMinor = 0
-        extraResetsAt = nil
-        freeCreditsMinor = 0
         limitResetsLeft = 0
         limitResetGrants = []
         sessionCreditsLimit = 0
         sessionCreditsUsed = 0
         sessionCreditsResetsAt = nil
-        hasCreditUsage = false
         hasFetchedData = false
         hasWeeklySonnet = false
         hasWeeklyFable = false
@@ -1012,6 +1018,15 @@ class UsageManager: ObservableObject {
             }
             authExpired = true
             errorMessage = message
+        case .accountUnknown:
+            if hasCookie {
+                fetchUsageViaCookie()
+                return
+            }
+            let message = "\(label): account unknown — paste a session cookie once"
+            oauthProblem = message
+            authExpired = true
+            errorMessage = message
         case .transport:
             errorMessage = "Network error"
         case .http(let code):
@@ -1053,7 +1068,9 @@ class UsageManager: ObservableObject {
                     } else if !retried {
                         self.fetchUsageViaOAuth(forceRefresh: true, retried: true)
                     } else {
-                        self.handleOAuthFailure(.lost)
+                        // Only an invalid_grant answer means the sign-in is lost; the next poll tries again.
+                        self.errorMessage = "HTTP 401"
+                        self.updateStatusBar()
                     }
                 default:
                     self.errorMessage = "HTTP \(http.statusCode)"
@@ -1085,7 +1102,10 @@ class UsageManager: ObservableObject {
                 return
             }
 
-            DispatchQueue.main.async { self.orgId = orgId }
+            DispatchQueue.main.async {
+                // The cookie can name another org of the same login; the OAuth pair is matched against the slot's org.
+                if !self.usesClaudeCodeLogin || self.orgId == nil { self.orgId = orgId }
+            }
             self.fetchUsageWithOrgId(orgId)
             self.fetchExtraUsage(orgId)
             self.fetchFreeCredits(orgId)
@@ -1303,6 +1323,8 @@ class UsageManager: ObservableObject {
                     sessionUsage = Int(sessionUtil)
                     sessionLimit = 100
                 }
+                // Null while no session runs: the previous reset time is over and must not stay on the bar.
+                sessionResetsAt = nil
                 if let resetsAtString = fiveHour["resets_at"] as? String {
                     NSLog("🕐 Session resets_at string: \(resetsAtString)")
                     if let resetsAt = parseAPIDate(resetsAtString) {
@@ -2394,6 +2416,13 @@ struct UsageView: View {
                         Text("\(Int(secondary.weeklyPercentage * 100))% used")
                             .font(.caption)
                             .foregroundColor(Color.secondaryText)
+
+                        // The last read failed, so the bar above shows an older value.
+                        if let error = secondary.errorMessage {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
                     }
                 } else if let error = secondary.errorMessage {
                     Text(error)

@@ -128,16 +128,19 @@ enum OAuthAction: Equatable { case adoptLive, useOwn, refreshOwn, none }
 /// What to do with the OAuth pair of one slot.
 ///  - Claude Code is logged in to the slot's account (live org == slot org): never refresh. Adopt the live pair
 ///    when its access token differs from the own copy, else use the own copy.
-///  - Claude Code is logged in to another account (or the org is unknown) and an own copy exists: refresh it
-///    when it has less than 5 minutes left, else use it.
+///  - Claude Code may hold this grant (its org cannot be read, or its pair has the same refresh token): use the own
+///    copy and never refresh, because a refresh spends the token Claude Code still needs and signs it out.
+///  - Claude Code is logged in to another account and an own copy exists: refresh it when it has less than
+///    5 minutes left, else use it.
 ///  - No own copy: nothing to use.
-func oauthAction(liveOrg: String?, slotOrg: String?, liveAccessChanged: Bool, own: OAuthPair?,
-                 now: Date) -> OAuthAction {
+func oauthAction(liveOrg: String?, slotOrg: String?, liveAccessChanged: Bool, liveSharesGrant: Bool,
+                 own: OAuthPair?, now: Date) -> OAuthAction {
     if let liveOrg = liveOrg, let slotOrg = slotOrg, liveOrg == slotOrg {
         if liveAccessChanged { return .adoptLive }
         return own == nil ? .none : .useOwn
     }
     guard let own = own else { return .none }
+    if liveOrg == nil || liveSharesGrant { return .useOwn }
     return own.secondsLeft(now: now) < oauthRefreshMargin ? .refreshOwn : .useOwn
 }
 
@@ -188,6 +191,8 @@ enum OAuthSyncError: Error, Equatable {
     case lost
     /// The refreshed pair could not be saved, so it is not used.
     case storeFailed
+    /// The slot's org is unknown and a refresh is due: only a pasted cookie can supply the org.
+    case accountUnknown
     case transport(String)
     case http(Int)
 }
@@ -265,6 +270,8 @@ final class OAuthAccount {
     // Confined to `queue`.
     private var lostRefreshToken: String?
     private var rejectedLiveToken: String?
+    /// A refreshed pair the Keychain did not take. The stored one is spent, so this is the only valid copy.
+    private var unsavedPair: OAuthPair?
 
     init(store: @escaping (OAuthPair) throws -> Void,
          loadOwn: @escaping () -> OAuthPair?,
@@ -321,7 +328,8 @@ final class OAuthAccount {
 
     private func run(slotOrg knownOrg: String?, forceRefresh: Bool) -> OAuthSyncResult {
         var slotOrg = knownOrg
-        let own = loadOwn()
+        if let unsaved = unsavedPair, (try? store(unsaved)) != nil { unsavedPair = nil }
+        let own = unsavedPair ?? loadOwn()
         var learnedOrg: String?
         // The ownership rule compares Claude Code's org with the slot's org, so learn the slot's org from the own
         // pair first when it is unknown.
@@ -338,9 +346,10 @@ final class OAuthAccount {
         let live = loadLive()
         let liveOrgValue = liveOrg()
         let changed = live != nil && live?.accessToken != own?.accessToken
-        var holdsGrant = liveOrgValue != nil && liveOrgValue == slotOrg
+        let sharesGrant = live != nil && live?.refreshToken == own?.refreshToken
+        var holdsGrant = liveOrgValue == nil || liveOrgValue == slotOrg || sharesGrant
         var action = oauthAction(liveOrg: liveOrgValue, slotOrg: slotOrg, liveAccessChanged: changed,
-                                 own: own, now: now())
+                                 liveSharesGrant: sharesGrant, own: own, now: now())
 
         if action == .adoptLive {
             if let live = live, live.accessToken != rejectedLiveToken {
@@ -349,6 +358,7 @@ final class OAuthAccount {
                     // Claude Code's pair belongs to this account. A failed save is retried on the next sync,
                     // the live pair is usable meanwhile.
                     try? store(live)
+                    unsavedPair = nil
                     lostRefreshToken = nil
                     return .ready(live, .adopted)
                 case .some:
@@ -376,11 +386,12 @@ final class OAuthAccount {
         case .adoptLive:
             return .noPair  // unreachable: handled above
         case .useOwn:
+            if unsavedPair != nil { return .failed(.storeFailed) }
             return .ready(own!, holdsGrant ? .ownHeldByClaudeCode : .own)
         case .refreshOwn:
             let old = own!
             // Never refresh on a guess: with the slot's org unknown, Claude Code may hold this very grant.
-            if slotOrg == nil { return .failed(.transport("account unknown")) }
+            if slotOrg == nil { return .failed(.accountUnknown) }
             if old.refreshToken == lostRefreshToken { return .failed(.lost) }
             let renewed: OAuthPair
             do {
@@ -392,7 +403,11 @@ final class OAuthAccount {
                 return .failed(.transport("refresh failed"))
             }
             // Save before use: the old refresh token is spent once the server answered.
-            do { try store(renewed) } catch { return .failed(.storeFailed) }
+            do { try store(renewed) } catch {
+                unsavedPair = renewed
+                return .failed(.storeFailed)
+            }
+            unsavedPair = nil
             return .ready(renewed, .refreshed)
         }
     }

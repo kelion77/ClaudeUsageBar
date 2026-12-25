@@ -94,25 +94,27 @@ struct ClaudeCodeLoginCheck {
     static func main() throws {
         // 1. Same account as Claude Code: never refresh, even when the own copy is expired.
         let expired = pair("own-old", minutesLeft: -30)
-        precondition(oauthAction(liveOrg: slotOrg, slotOrg: slotOrg, liveAccessChanged: true, own: expired, now: now) == .adoptLive,
+        precondition(oauthAction(liveOrg: slotOrg, slotOrg: slotOrg, liveAccessChanged: true, liveSharesGrant: false, own: expired, now: now) == .adoptLive,
                      "same org, live token changed -> adoptLive")
-        precondition(oauthAction(liveOrg: slotOrg, slotOrg: slotOrg, liveAccessChanged: false, own: expired, now: now) == .useOwn,
+        precondition(oauthAction(liveOrg: slotOrg, slotOrg: slotOrg, liveAccessChanged: false, liveSharesGrant: false, own: expired, now: now) == .useOwn,
                      "same org, live token unchanged -> useOwn, never refreshOwn")
-        precondition(oauthAction(liveOrg: slotOrg, slotOrg: slotOrg, liveAccessChanged: true, own: nil, now: now) == .adoptLive,
+        precondition(oauthAction(liveOrg: slotOrg, slotOrg: slotOrg, liveAccessChanged: true, liveSharesGrant: false, own: nil, now: now) == .adoptLive,
                      "same org without own copy adopts")
 
         // 2. Another account in Claude Code: refresh inside the 5 minute margin.
-        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, own: pair("a", minutesLeft: 4), now: now) == .refreshOwn,
+        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, liveSharesGrant: false, own: pair("a", minutesLeft: 4), now: now) == .refreshOwn,
                      "4 minutes left -> refreshOwn")
-        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, own: pair("a", minutesLeft: 10), now: now) == .useOwn,
+        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, liveSharesGrant: false, own: pair("a", minutesLeft: 10), now: now) == .useOwn,
                      "10 minutes left -> useOwn")
-        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, own: pair("a", minutesLeft: 5), now: now) == .useOwn,
+        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, liveSharesGrant: false, own: pair("a", minutesLeft: 5), now: now) == .useOwn,
                      "exactly 5 minutes left -> useOwn")
-        precondition(oauthAction(liveOrg: nil, slotOrg: slotOrg, liveAccessChanged: false, own: pair("a", minutesLeft: 1), now: now) == .refreshOwn,
-                     "unknown live org counts as another account")
-        precondition(oauthAction(liveOrg: otherOrg, slotOrg: nil, liveAccessChanged: true, own: pair("a", minutesLeft: 1), now: now) == .refreshOwn,
+        precondition(oauthAction(liveOrg: nil, slotOrg: slotOrg, liveAccessChanged: false, liveSharesGrant: false, own: pair("a", minutesLeft: 1), now: now) == .useOwn,
+                     "unknown live org: Claude Code may hold the grant, never refresh")
+        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: false, liveSharesGrant: true, own: pair("a", minutesLeft: 1), now: now) == .useOwn,
+                     "same refresh token as Claude Code, never refresh")
+        precondition(oauthAction(liveOrg: otherOrg, slotOrg: nil, liveAccessChanged: true, liveSharesGrant: false, own: pair("a", minutesLeft: 1), now: now) == .refreshOwn,
                      "unknown slot org counts as another account")
-        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, own: nil, now: now) == .none,
+        precondition(oauthAction(liveOrg: otherOrg, slotOrg: slotOrg, liveAccessChanged: true, liveSharesGrant: false, own: nil, now: now) == .none,
                      "no own copy -> none")
 
         // 3. Refresh: the pair is stored before the completion sees it.
@@ -137,6 +139,48 @@ struct ClaudeCodeLoginCheck {
             guard case let .failed(error) = result else { preconditionFailure("store failure must fail: \(result)") }
             precondition(error == .storeFailed, "store error surfaces")
             precondition(ready(result) == nil, "the unsaved pair is not used")
+        }
+        // A save that fails once: the renewed pair is saved by the next sync, without a second refresh.
+        do {
+            let log = Log()
+            let attempts = Box(0)
+            let saved = Box(pair("own", refresh: "spent", minutesLeft: 2))
+            let acct = OAuthAccount(
+                store: { stored in
+                    attempts.set(attempts.get() + 1)
+                    if attempts.get() <= 2 { throw OAuthSyncError.storeFailed }
+                    saved.set(stored)
+                },
+                loadOwn: { saved.get() }, loadLive: { nil }, liveOrg: { otherOrg }, profileOrg: { _ in nil },
+                refresh: { old in
+                    log.add("refresh:\(old.refreshToken)")
+                    return old.refreshed(accessToken: "new1", refreshToken: "newr", expiresInSeconds: 3600, scope: nil, now: now)!
+                },
+                now: { now }, queue: DispatchQueue(label: "check.unsaved"), resultQueue: DispatchQueue(label: "check.results"))
+            guard case .failed(.storeFailed) = syncAndWait(acct) else { preconditionFailure("first save fails") }
+            guard case .failed(.storeFailed) = syncAndWait(acct) else { preconditionFailure("an unsaved pair is not used") }
+            guard let (used, _) = ready(syncAndWait(acct)) else { preconditionFailure("saved on the third attempt") }
+            precondition(used.accessToken == "new1" && saved.get().accessToken == "new1", "the renewed pair survives a failed save")
+            precondition(log.all == ["refresh:spent"], "the spent token is not sent again: \(log.all)")
+        }
+        // Claude Code may hold the grant: no refresh, also when a 401 asks for one.
+        for (org, liveRefresh) in [(nil, "other"), (otherOrg, "shared")] as [(String?, String)] {
+            let log = Log()
+            let acct = account(log: log, own: pair("own", refresh: "shared", minutesLeft: 1),
+                               live: pair("live", refresh: liveRefresh, minutesLeft: 400), liveOrg: org, profile: nil)
+            for force in [false, true] {
+                guard let (used, source) = ready(syncAndWait(acct, force: force)) else { preconditionFailure("own copy expected") }
+                precondition(used.accessToken == "own" && source.claudeCodeHoldsGrant, "own copy, held by Claude Code")
+            }
+            precondition(log.count("refresh") == 0, "the grant of Claude Code is not spent")
+        }
+        // A different grant of another account in Claude Code: a forced refresh still runs.
+        do {
+            let log = Log()
+            let acct = account(log: log, own: pair("own", minutesLeft: 60), live: pair("live", refresh: "work", minutesLeft: 400),
+                               liveOrg: otherOrg, profile: nil)
+            guard let (_, source) = ready(syncAndWait(acct, force: true)) else { preconditionFailure("refreshed pair expected") }
+            precondition(source == .refreshed && log.count("refresh") == 1, "forced refresh of the app's own grant")
         }
         // A dead refresh token: lost once, and no second refresh until the own copy changes.
         do {
@@ -177,7 +221,7 @@ struct ClaudeCodeLoginCheck {
         do {
             precondition(Thread.isMainThread, "the check itself runs on the main thread")
             let log = Log()
-            let acct = account(log: log, own: pair("own", minutesLeft: 1), live: pair("live-x", minutesLeft: 400),
+            let acct = account(log: log, own: pair("own", minutesLeft: 1), live: pair("live-x", refresh: "live-r", minutesLeft: 400),
                                liveOrg: otherOrg, profile: nil)
             _ = syncAndWait(acct)
             precondition(log.count("loadLive:main=false") == 1 && log.count("loadLive:main=true") == 0, "loadLive off main")
@@ -235,7 +279,7 @@ struct ClaudeCodeLoginCheck {
             let log = Log()
             let acct = account(log: log, own: pair("own", minutesLeft: 1), live: nil, liveOrg: slotOrg, profile: nil)
             let result = syncFull(acct, slotOrg: nil)
-            guard case .failed = result.outcome else { preconditionFailure("must not refresh blindly: \(result.outcome)") }
+            guard case .failed(.accountUnknown) = result.outcome else { preconditionFailure("must not refresh blindly: \(result.outcome)") }
             precondition(log.count("refresh") == 0, "unknown org: no refresh")
         }
 
